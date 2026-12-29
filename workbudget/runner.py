@@ -98,6 +98,7 @@ def classify(cmd):
 def foreground(db, policy, args):
     owner, cmd, timeout = args.owner, args.command, args.timeout
     if os.environ.get("WORKBUDGET_ACTIVE"):
+        confine()
         return run(cmd, int(os.environ["WORKBUDGET_ACTIVE"]), timeout)
     kind, mb = classify(cmd)
     ident = ticket(
@@ -143,7 +144,9 @@ def named(db, policy, name, tasks, ident, seq):
     with tx(db):
         row = db.execute("SELECT * FROM tickets WHERE id=?", (ident,)).fetchone()
         pending = db.execute(
-            "SELECT name, ? AS seq, failures FROM inbox WHERE name=? AND seq>=?", (seq, name, seq)
+            """SELECT i.name,a.seq,i.failures FROM attempts a JOIN inbox i ON i.name=a.owner
+               WHERE a.id=? AND a.owner=? AND a.seq=? AND i.seq>=a.seq""",
+            (ident, name, seq),
         ).fetchone()
         if (
             not row

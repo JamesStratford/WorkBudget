@@ -76,6 +76,57 @@ class Commands(unittest.TestCase):
         self.assertEqual(result.returncode, 0xC0000005, result.stderr)
         self.assertEqual(self.history()[0][1], 0xC0000005)
 
+    def test_status_escapes_unencodable_owner(self):
+        with closing(queue.connect(self.home)) as db:
+            queue.ticket(db, "build", "frontend-東京", 2, 32, "")
+            self.env["PYTHONIOENCODING"] = "cp1252"
+            result = self.cli("status")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(r"frontend-\u6771\u4eac", result.stdout)
+
+    def test_oversized_timeout_is_rejected_before_launch(self):
+        result = self.cli(
+            "run",
+            "--timeout",
+            "4294968",
+            "--memory",
+            "32",
+            "long",
+            sys.executable,
+            "-c",
+            "from pathlib import Path; import sys; Path(sys.argv[1]).touch()",
+            str(self.home / "ran"),
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("4294967", result.stderr)
+        self.assertFalse((self.home / "ran").exists())
+
+    def test_nested_timeout_releases_descendants_before_outer_exit(self):
+        inner = (
+            "import subprocess,sys,time; "
+            "p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(15)'],"
+            "stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); "
+            "print(p.pid,flush=True); time.sleep(20)"
+        )
+        outer = """
+import subprocess, sys, time
+from workbudget import windows
+result = subprocess.run(
+    [sys.executable, '-m', 'workbudget', 'run', '--timeout', '2', 'inner',
+     sys.executable, '-c', sys.argv[1]], stdout=subprocess.PIPE, text=True
+)
+pid = int(result.stdout)
+for _ in range(30):
+    if not windows.birth(pid):
+        break
+    time.sleep(0.05)
+print(result.returncode, windows.birth(pid))
+"""
+        result = self.cli("run", "--memory", "32", "outer", sys.executable, "-c", outer, inner)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "124 0")
+        self.assertEqual(len(self.history()), 1)
+
     def test_timeout_releases_descendants(self):
         code = (
             "import subprocess,sys,time; "

@@ -25,29 +25,46 @@ def enqueue(db, tasks, name):
                     ON CONFLICT(name) DO UPDATE SET seq=seq+1""",
             (name, now, due),
         )
+        # A repeated request must include any newer pending prerequisite. If the
+        # prerequisite arrives later, wait for its first pass without submitting it.
+        db.executemany(
+            """INSERT OR REPLACE INTO dependencies(task,prerequisite,required)
+               VALUES(?,?,coalesce((SELECT seq FROM inbox WHERE name=?),1))""",
+            [(name, p, p) for p in task.after],
+        )
 
 
 def finish(db, tasks, row, rc, *, ident=None, metrics=(0, 0, 0, 0)):
     """Acknowledge exactly the admitted generation as its ticket is released."""
-    now = time.time()
-    name = row["name"]
     with tx(db):
-        if ident is not None:
-            queue.record_completion(db, ident, rc, metrics)
+        if ident is not None and not queue.record_completion(db, ident, rc, metrics, named=True):
+            return  # The task launcher already acknowledged this attempt.
+        name = row["name"]
         if rc:
-            backoff = min(1800, 30 * 2 ** min(6, row["failures"]))
-            db.execute(
-                "UPDATE inbox SET failures=failures+1,due=? WHERE name=?", (now + backoff, name)
-            )
-        else:
-            put(db, "done:" + name, now)
-            db.execute("DELETE FROM inbox WHERE name=? AND seq=?", (name, row["seq"]))
-            # A request arrived while this generation was running.
-            task = tasks[name]
-            db.execute(
-                "UPDATE inbox SET first=?,due=?,failures=0 WHERE name=?",
-                (now, now + max(task.cooldown, task.delay), name),
-            )
+            retry(db, name, row["failures"])
+            return
+        now = time.time()
+        put(db, "done:" + name, now)
+        db.execute(
+            "UPDATE dependencies SET required=0 WHERE prerequisite=? AND required<=?",
+            (name, row["seq"]),
+        )
+        if db.execute("DELETE FROM inbox WHERE name=? AND seq=?", (name, row["seq"])).rowcount:
+            db.execute("DELETE FROM dependencies WHERE task=?", (name,))
+            return
+        # A request arrived while this generation was running.
+        task = tasks[name]
+        db.execute(
+            "UPDATE inbox SET first=?,due=?,failures=0 WHERE name=?",
+            (now, now + max(task.cooldown, task.delay), name),
+        )
+
+
+def retry(db, name, failures):
+    backoff = min(1800, 30 * 2 ** min(6, failures))
+    db.execute(
+        "UPDATE inbox SET failures=failures+1,due=? WHERE name=?", (time.time() + backoff, name)
+    )
 
 
 def ready(db, tasks):
@@ -55,19 +72,15 @@ def ready(db, tasks):
     unknown = set(rows) - tasks.keys()
     if unknown:
         raise ValueError("Unconfigured pending task: " + ", ".join(sorted(unknown)))
+    satisfied = {
+        (r["task"], r["prerequisite"])
+        for r in db.execute("SELECT task,prerequisite FROM dependencies WHERE required=0")
+    }
     for name, row in rows.items():
         if row["due"] > time.time():
             continue
         # A fresh burst after a successful prerequisite must not starve downstream work.
-        if any(
-            p in rows
-            and (
-                rows[p]["failures"]
-                or rows[p]["first"] <= row["due"]
-                or stat(db, "done:" + p) < row["due"]
-            )
-            for p in tasks[name].after
-        ):
+        if any(p in rows and (name, p) not in satisfied for p in tasks[name].after):
             continue
         yield row
 
@@ -79,6 +92,14 @@ def launch(*args):
 def claim(db, policy, tasks, cpu):
     """Refresh ready tickets and reserve one slot in the same transaction."""
     queue.reap(db)
+    # If the dispatcher also died, no parent is left to receive the exit code.
+    abandoned = db.execute(
+        """SELECT a.id,a.owner,i.failures FROM attempts a JOIN inbox i ON i.name=a.owner
+           WHERE NOT EXISTS (SELECT 1 FROM tickets t WHERE t.id=a.id)"""
+    ).fetchall()
+    for attempt in abandoned:
+        queue.record_completion(db, attempt["id"], 1, (0, 0, 0, 0), named=True)
+        retry(db, attempt["owner"], attempt["failures"])
     active = set()
     waiting = {}
     for r in db.execute("SELECT * FROM tickets WHERE priority=3"):
@@ -96,7 +117,9 @@ def claim(db, policy, tasks, cpu):
         ident = waiting.pop(name, None)
         if ident is None:
             task = tasks[name]
-            ident = ticket(db, task.kind, name, 3, task.memory_mib, task.drives)
+            since = stat(db, "waiting:" + name) or queue.NOW()
+            put(db, "waiting:" + name, since)
+            ident = ticket(db, task.kind, name, 3, task.memory_mib, task.drives, created=since)
         candidates[ident] = row
 
     # A newly queued prerequisite can make a previously ready task ineligible.
@@ -106,6 +129,13 @@ def claim(db, policy, tasks, cpu):
         return None, None, ""
     ident, _, why = queue.admit_one(db, set(candidates), cpu, policy)
     if ident is not None:
+        row = candidates[ident]
+        db.execute(
+            """INSERT INTO attempts(id,owner,seq,kind,created,started)
+               SELECT id,owner,?,kind,created,started FROM tickets WHERE id=?""",
+            (row["seq"], ident),
+        )
+        db.execute("DELETE FROM stats WHERE k=?", ("waiting:" + row["name"],))
         # This dispatcher runs serially. Don't block foreground jobs while it is busy.
         db.execute(
             "DELETE FROM tickets WHERE pid=? AND priority=3 AND started IS NULL", (os.getpid(),)
@@ -145,8 +175,7 @@ def serve(db, policy, tasks):
             rc = sp.call(launch("_task", name, str(ident), str(row["seq"])), stdin=sp.DEVNULL)
             if rc:
                 # The child may have failed before it could acknowledge the request.
-                if db.execute("SELECT 1 FROM tickets WHERE id=?", (ident,)).fetchone():
-                    finish(db, tasks, row, rc, ident=ident)
+                finish(db, tasks, row, rc, ident=ident)
                 print(
                     f"[workbudget] {name} exited {rc}, retry scheduled",
                     file=sys.stderr,

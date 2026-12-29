@@ -56,7 +56,8 @@ def _main():
                 config.label(args.kind)
             if args.memory is not None:
                 config.number(args.memory, "memory")
-            config.number(args.timeout, "timeout")
+            # Windows waits take a DWORD in milliseconds. 0xFFFFFFFF means infinite.
+            config.number(args.timeout, "timeout", high=0xFFFFFFFE // 1000)
             args.drives = config.drives(args.drives)
         root = config.home()
         policy, tasks = config.load(root)
@@ -64,6 +65,8 @@ def _main():
             if args.action == "run":
                 return runner.foreground(db, policy, args)
             if args.action == "status":
+                if hasattr(sys.stdout, "reconfigure"):
+                    sys.stdout.reconfigure(errors="backslashreplace")
                 print(f"Queue: {root}")
                 while True:
                     queue.status(db, policy)
@@ -88,6 +91,12 @@ def _main():
                         raise ValueError("Wait for the running task before removing it")
                     if not db.execute("DELETE FROM inbox WHERE name=?", (args.name,)).rowcount:
                         raise ValueError("No pending task with that name")
+                    db.execute("DELETE FROM attempts WHERE owner=?", (args.name,))
+                    db.execute(
+                        "DELETE FROM dependencies WHERE task=? OR prerequisite=?",
+                        (args.name, args.name),
+                    )
+                    db.execute("DELETE FROM stats WHERE k=?", ("waiting:" + args.name,))
                 return 0
             return worker.serve(db, policy, tasks)
     except KeyboardInterrupt:

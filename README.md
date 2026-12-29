@@ -40,12 +40,12 @@ All WorkBudget options go **before the owner**. Arguments after it belong to the
 | Load | Defer new jobs at 92% CPU utilisation and named background tasks at 80%. After 90 seconds a lone foreground job can use half the usual reserve if CPU is below 80%. |
 | Order | Urgent jobs (`--blocking`) precede ordinary jobs, followed by background tasks. Waiting jobs gain priority every two minutes. An ineligible job does not block eligible work. |
 | Disk | Jobs declaring overlapping `--drives` wait for one another. For example, `CD` reserves C and D. |
-| Runtime | The default limit is 2,700 seconds of execution. Change it with `--timeout SECONDS`. Queue time is separate. |
+| Runtime | The default limit is 2,700 seconds of execution. Set `--timeout SECONDS` from 1 to 4,294,967. Queue time is separate. |
 | Exit | Child exit code on completion, 124 on timeout, 127 for a missing executable, 130 on a handled interrupt. |
 
 `--memory` is an estimate in MiB. The defaults are 1,536 for builds and tests, 4,096 for Blender and 2,048 for FFmpeg and ShaderCompiler. `--kind` groups similar jobs for peak estimates and exclusivity. The observed contribution is capped at 8,192 MiB. RAM and drive reservations are cooperative. They cannot evict processes or throttle unrelated applications.
 
-Jobs run below normal priority. The launcher sets `OMP_NUM_THREADS` and `DOTNET_PROCESSOR_COUNT` to the slot width and disables .NET compiler sharing and MSBuild node reuse for the child. Nested foreground calls inherit the outer slot. Closing the outer launcher ends remaining descendants, including processes a build leaves behind.
+Jobs run below normal priority. The launcher sets `OMP_NUM_THREADS` and `DOTNET_PROCESSOR_COUNT` to the slot width and disables .NET compiler sharing and MSBuild node reuse for the child. Nested foreground calls share the outer slot. Each launcher ends its own remaining descendants when it exits, including on timeout.
 
 ## Configure the shared profile
 
@@ -88,9 +88,10 @@ workbudget drain
 - `drain` runs one dispatcher in the calling terminal until the inbox is empty. Run it from a separate terminal or a trusted hook after submitting work. A second dispatcher exits if one already owns the queue.
 - If a task is waiting for memory, a drive or an exclusive workload, the dispatcher can run another eligible task first.
 - Requests before admission share a run. A new request during execution schedules another pass. Delay and cooldown are in seconds. `after = ["refresh"]` waits for pending refresh work without submitting it.
+- If you request both `refresh` and a dependent task again during a refresh, the dependent task waits for the second refresh. Later refresh requests alone do not keep postponing the dependent task.
 - Tasks run at idle priority with stdin closed. Failures retry after 30 seconds with exponential backoff up to 30 minutes. Stop with Ctrl+C. Resume pending requests with `drain`, or use `workbudget forget refresh` with the worker stopped.
 - If the dispatcher exits while a task is still running, you can restart `drain`. The running task records its own result, and the replacement dispatcher skips that task until it finishes. `forget` rejects requests while the dispatcher or the named task is running.
-- Use repeatable tasks. A crash of the task process between execution and acknowledgement can cause a repeat. Foreground commands have no automatic retries.
+- Use repeatable tasks. A crash of the task process between execution and acknowledgement can cause a repeat. If both the task launcher and dispatcher exit before recording a result, the next dispatcher records exit code 1 and schedules a retry with backoff. Foreground commands have no automatic retries.
 
 ## Use with Claude Code, Codex or other agents
 

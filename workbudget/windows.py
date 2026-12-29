@@ -98,17 +98,23 @@ class Limits(C.Structure):
     ]
 
 
-def confine(mask, background):
+def confine(mask=None, background=False):
     # With KILL_ON_JOB_CLOSE the launcher must own the handle until it exits.
-    # All descendants inherit affinity and idle/below-normal scheduling priority.
+    # A nested launcher needs its own lifetime, but inherits the outer slot's limits.
     job = K.CreateJobObjectW(None, None)
-    limits = Limits(flags=0x2000 | 0x20 | 0x10, priority=0x40 if background else 0x4000, mask=mask)
-    if (
-        not job
-        or not K.SetInformationJobObject(job, 9, C.byref(limits), C.sizeof(limits))
-        or not K.AssignProcessToJobObject(job, K.GetCurrentProcess())
-    ):
+    if not job:
         raise C.WinError(C.get_last_error())
+    limits = Limits(flags=0x2000)
+    if mask is not None:
+        limits.flags |= 0x20 | 0x10
+        limits.priority = 0x40 if background else 0x4000
+        limits.mask = mask
+    if not K.SetInformationJobObject(
+        job, 9, C.byref(limits), C.sizeof(limits)
+    ) or not K.AssignProcessToJobObject(job, K.GetCurrentProcess()):
+        error = C.get_last_error()
+        K.CloseHandle(job)
+        raise C.WinError(error)
     return job
 
 

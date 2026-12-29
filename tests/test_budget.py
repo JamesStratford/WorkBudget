@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -182,6 +183,87 @@ class Budget(unittest.TestCase):
         worker.finish(self.db, self.tasks, post, 0)
         worker.enqueue(self.db, self.tasks, "post")
         self.assertFalse(list(worker.ready(self.db, self.tasks)))
+
+    def claim(self):
+        with queue.tx(self.db):
+            return worker.claim(self.db, self.policy, self.tasks, 0)
+
+    def test_repeated_downstream_request_waits_for_latest_prerequisite(self):
+        with patch.object(worker.time, "time", return_value=10000) as clock:
+            for name in ("first", "post"):
+                worker.enqueue(self.db, self.tasks, name)
+            ident, first, _ = self.claim()
+            clock.return_value += 1
+            for name in ("first", "post"):
+                worker.enqueue(self.db, self.tasks, name)
+            clock.return_value += 1
+            worker.finish(self.db, self.tasks, first, 0, ident=ident)
+            ident, row, _ = self.claim()
+            self.assertEqual((row["name"], row["seq"]), ("first", 2))
+            # A later burst alone must not keep postponing the requested post.
+            worker.enqueue(self.db, self.tasks, "first")
+            clock.return_value += 1
+            worker.finish(self.db, self.tasks, row, 0, ident=ident)
+            _, post, _ = self.claim()
+            self.assertEqual((post["name"], post["seq"]), ("post", 2))
+
+    def test_reaped_failed_task_still_backs_off_once(self):
+        worker.enqueue(self.db, self.tasks, "first")
+        with closing(queue.connect(self.root)) as other:
+            def crash(*args, **kwargs):
+                # Simulate a dead launcher that another terminal reaps before wait returns.
+                with queue.tx(other):
+                    other.execute("UPDATE tickets SET born=born-1")
+                    queue.reap(other)
+                return 17
+
+            with patch.object(worker.sp, "call", crash), patch.object(
+                queue, "busy", side_effect=[0, KeyboardInterrupt]
+            ), self.assertRaises(KeyboardInterrupt):
+                worker.serve(self.db, self.policy, self.tasks)
+        self.assertFalse(list(worker.ready(self.db, self.tasks)))
+        row = self.db.execute("SELECT failures,due FROM inbox").fetchone()
+        self.assertEqual(row["failures"], 1)
+        self.assertGreater(row["due"], worker.time.time() + 25)
+        self.assertEqual([r[0] for r in self.db.execute("SELECT rc FROM history")], [17])
+
+    def test_dispatcher_recovery_accounts_for_an_abandoned_attempt_once(self):
+        worker.enqueue(self.db, self.tasks, "first")
+        ident, row, _ = self.claim()
+        self.db.execute("UPDATE tickets SET born=born-1")
+        self.assertIsNone(self.claim()[0])
+        self.assertIsNone(self.claim()[0])
+        # A late acknowledgement must not apply a second retry or clear the request.
+        worker.finish(self.db, self.tasks, row, 0, ident=ident)
+        self.assertEqual(self.db.execute("SELECT failures FROM inbox").fetchone()[0], 1)
+        self.assertEqual([r[0] for r in self.db.execute("SELECT rc FROM history")], [1])
+
+    def test_failed_launch_and_dispatcher_acknowledge_once(self):
+        worker.enqueue(self.db, self.tasks, "first")
+        ident, row, _ = self.claim()
+        worker.finish(self.db, self.tasks, row, 17, ident=ident)
+        worker.finish(self.db, self.tasks, row, 17, ident=ident)
+        self.assertEqual(self.db.execute("SELECT failures FROM inbox").fetchone()[0], 1)
+        self.assertEqual([r[0] for r in self.db.execute("SELECT rc FROM history")], [17])
+
+    def test_blocked_task_keeps_priority_when_another_runs(self):
+        self.tasks["first"] = replace(self.tasks["first"], drives="D")
+        with patch.object(queue, "NOW", return_value=1000) as clock:
+            occupied = self.new(drive="D")
+            self.admit(occupied)
+            worker.enqueue(self.db, self.tasks, "first")
+            self.assertEqual(self.claim()[2], "bulk disk I/O")
+            # One priority boost ties fresh foreground work. The older job should win.
+            clock.return_value += 130
+            worker.enqueue(self.db, self.tasks, "second")
+            ident, row, _ = self.claim()
+            self.assertEqual(row["name"], "second")
+            worker.finish(self.db, self.tasks, row, 0, ident=ident)
+            queue.complete(self.db, occupied, 0)
+            self.new()
+            ident, first, why = self.claim()
+            self.assertIsNotNone(ident, why)
+            self.assertEqual(first["name"], "first")
 
     def test_untrusted_or_invalid_config(self):
         with self.assertRaises(ValueError):
