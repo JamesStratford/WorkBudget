@@ -7,10 +7,65 @@ import time
 from contextlib import contextmanager
 
 from . import results
-from .windows import available, birth, busy, system, timestamp
+from .windows import available, birth, busy, physical_mib, system, timestamp
 
 NOW = time.time
 SHARED = -1
+OVERRIDE = -2  # Running outside the normal slot pool.
+BACKGROUND = -3  # Named tasks have their own lane and never take a foreground slot.
+BACKGROUND_PRIORITY = 3
+HISTORY_LIMIT = 5000
+RECENT_RUNS = 10
+MEMORY_RESERVE = "memory reserve"
+JOINING = "concurrent verification"
+ADDED_COLUMNS = (
+    ("attempts", "detected", "REAL"),
+    ("history", "estimated", "INTEGER NOT NULL DEFAULT 0"),
+    ("history", "command", "TEXT"),
+    ("history", "command_key", "TEXT"),
+    ("history", "resident", "INTEGER"),
+    ("history", "blocker", "TEXT"),
+    ("history", "mode", "TEXT"),
+    ("tickets", "requested", "INTEGER"),
+    ("tickets", "solo", "INTEGER"),
+    ("tickets", "queue_timeout", "INTEGER"),
+    ("tickets", "command", "TEXT"),
+    # Not "digest": older launchers join tickets to checks, where that name would be ambiguous.
+    ("tickets", "command_key", "TEXT"),
+    ("tickets", "used", "INTEGER"),
+    ("tickets", "resident", "INTEGER"),
+    ("tickets", "blocker", "TEXT"),
+    ("tickets", "bypassed", "INTEGER"),
+    ("tickets", "claimed", "INTEGER"),  # The caller chose the estimate with --memory.
+    ("tickets", "gpu", "INTEGER"),
+    ("checks", "registered", "INTEGER"),
+)
+
+
+class AdmissionError(RuntimeError):
+    def __init__(self, message, ident=None):
+        super().__init__(message)
+        self.ident = ident
+
+
+class QueueTimeout(AdmissionError):
+    pass
+
+
+class Deferred(AdmissionError):
+    """The job would wait longer than its caller agreed to. It did not start."""
+
+
+def check_memory(estimate, policy, *, background, ident=None):
+    reserve = policy.reserve_mib if background else policy.reserve_mib // 2
+    total = physical_mib()
+    if estimate + reserve > total:
+        option = "solo = true for this task" if background else "--solo"
+        raise AdmissionError(
+            f"{estimate} MiB estimate + {reserve} MiB minimum reserve exceeds "
+            f"{total} MiB physical RAM. Reduce the estimate or use {option} "
+            "to run alone with Windows paging.", ident,
+        )
 
 
 class Connection(sqlite3.Connection):
@@ -49,7 +104,7 @@ def connect(root):
     CREATE TABLE IF NOT EXISTS tickets(
       id INTEGER PRIMARY KEY AUTOINCREMENT, pid INTEGER, born INTEGER, kind TEXT, owner TEXT,
       priority INTEGER, mb INTEGER, drive TEXT, created REAL, started REAL, slot INTEGER,
-      requested INTEGER);
+      requested INTEGER, solo INTEGER, queue_timeout INTEGER);
     CREATE TABLE IF NOT EXISTS checks(
       id INTEGER PRIMARY KEY, digest TEXT, passed INTEGER DEFAULT 0, registered INTEGER);
     CREATE TRIGGER IF NOT EXISTS release_check AFTER DELETE ON tickets
@@ -63,20 +118,28 @@ def connect(root):
     CREATE INDEX IF NOT EXISTS successful_peaks ON history(kind,ended DESC,id DESC)
       WHERE rc=0 AND peak>0;
     """)
+    upgrade(db)
+    return db
+
+
+def upgrade(db):
+    """Add what newer versions need, keeping the history and tickets of older ones."""
     # Two terminals can upgrade the same profile simultaneously. Recheck once
     # the writer lock is held, without locking already upgraded readers.
-    for table, column, definition in (
-        ("attempts", "detected", "REAL"),
-        ("history", "estimated", "INTEGER NOT NULL DEFAULT 0"),
-        ("tickets", "requested", "INTEGER"),
-        ("checks", "registered", "INTEGER"),
-    ):
+    for table, column, definition in ADDED_COLUMNS:
         query = f"SELECT 1 FROM pragma_table_info('{table}') WHERE name=?"
         if not db.execute(query, (column,)).fetchone():
             with tx(db):
                 if not db.execute(query, (column,)).fetchone():
                     db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
-    return db
+    db.executescript("""
+    CREATE INDEX IF NOT EXISTS command_runs ON history(command_key,id DESC)
+      WHERE command_key IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS labelled_runs ON history(command,id DESC) WHERE command IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS deferrals(
+      command_key TEXT, owner TEXT, created REAL, expires REAL, bypassed INTEGER,
+      PRIMARY KEY(command_key, owner));
+    """)
 
 
 @contextmanager
@@ -122,26 +185,55 @@ def reap(db):
 
 
 def peak_estimate(db, kind):
+    """Highest recent peak of a kind whose jobs all do the same work, like a named task."""
     peaks = db.execute(
-        """SELECT peak FROM history WHERE kind=? AND rc=0 AND peak>0
+        """SELECT coalesce(resident,peak) FROM history WHERE kind=? AND rc=0 AND peak>0
            ORDER BY ended DESC,id DESC LIMIT 5""",
         (kind,),
     )
     return min(8192, max((r[0] for r in peaks), default=0))
 
 
-def ticket(db, kind, owner, priority, mb, drive, pid=None, *, created=None):
+def measured_memory(db, command_key):
+    """Peak physical memory of this exact command. Failed runs use memory too."""
+    return db.execute(
+        """SELECT coalesce(max(resident),0) FROM (SELECT resident FROM history
+           WHERE command_key=? AND resident>0 ORDER BY id DESC LIMIT ?)""",
+        (command_key, RECENT_RUNS),
+    ).fetchone()[0]
+
+
+def similar_memory(db, command):
+    """Typical peak of commands with the same label. One unusual job must not dominate."""
+    peaks = sorted(r[0] for r in db.execute(
+        "SELECT resident FROM history WHERE command=? AND resident>0 ORDER BY id DESC LIMIT ?",
+        (command, RECENT_RUNS),
+    ))
+    return peaks[len(peaks) // 2] if peaks else 0
+
+
+def ticket(db, kind, owner, priority, mb, drive, pid=None, *, created=None,
+           solo=False, queue_timeout=None, command=None, command_key=None, gpu=False,
+           claimed=False, bypassed=0):
     pid = pid or os.getpid()
     born = birth(pid)
     if born <= 0:
         raise ProcessLookupError(pid)
-    effective = max(mb, peak_estimate(db, kind))
+    if claimed:
+        effective = mb
+    elif command_key:
+        effective = measured_memory(db, command_key) or mb
+    else:
+        effective = max(mb, peak_estimate(db, kind))
     return db.execute(
-        """INSERT INTO tickets(pid,born,kind,owner,priority,requested,mb,drive,created)
-        VALUES(?,?,?,?,?,?,?,?,?)""",
+        """INSERT INTO tickets(pid,born,kind,owner,priority,requested,mb,drive,created,
+                               solo,queue_timeout,command,command_key,gpu,
+                               claimed,bypassed)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             pid, born, kind, owner[:80], priority, mb, effective, drive,
-            NOW() if created is None else created,
+            NOW() if created is None else created, solo, queue_timeout, command, command_key, gpu,
+            claimed, bypassed,
         ),
     ).lastrowid
 
@@ -152,36 +244,52 @@ def register_check(db, key, ident):
 
 def ticket_snapshot(db):
     rows = db.execute(
-        """SELECT t.*,c.digest,c.passed FROM tickets t
+        """SELECT t.*,c.digest AS check_key,c.passed FROM tickets t
            LEFT JOIN checks c USING(id) ORDER BY t.id"""
     ).fetchall()
-    running_keys = {r["digest"] for r in rows if r["started"] is not None and r["digest"]}
+    running_keys = {r["check_key"] for r in rows if r["started"] is not None and r["check_key"]}
     return rows, running_keys
 
 
+def outstanding(job, now):
+    """Memory a running job has reserved but not yet touched."""
+    if job["used"] is None or job["slot"] == OVERRIDE:
+        # Older launchers do not report usage, and an override's estimate was never checked.
+        return job["mb"] if now - job["started"] < 30 else 0
+    return max(0, job["mb"] - job["used"])
+
+
 def fits(row, running, free, cpu, now, policy, *, quiet=False):
-    if len(running) >= len(policy.masks):
+    if any(r["solo"] for r in running):
+        return "solo job to finish"
+    background = row["priority"] >= BACKGROUND_PRIORITY
+    # Older dispatchers run background tasks in the foreground slots.
+    foreground = [r for r in running if r["slot"] != BACKGROUND]
+    if background and any(r["priority"] >= BACKGROUND_PRIORITY for r in running):
+        return "background job to finish"
+    if not background and len(foreground) >= len(policy.masks):
         # Only expand under sustained headroom. Keep the extra reservation
         # separate from the usual startup and memory pressure thresholds.
         if (
-            not policy.spare_mask or len(running) > len(policy.masks)
-            or row["priority"] > 2 or row["kind"] not in ("build", "tests")
+            not policy.spare_mask or len(foreground) > len(policy.masks)
+            or row["kind"] not in ("build", "tests")
             or row["drive"] or row["mb"] > 2048
             or not quiet or cpu >= 50 or any(now - r["started"] < 30 for r in running)
         ):
             return "all slots occupied"
         if free < policy.reserve_mib + 2048 + row["mb"]:
-            return "memory reserve"
-    if cpu >= 92 or (row["priority"] >= 3 and cpu >= 80):
+            return MEMORY_RESERVE
+    if cpu >= 92 or (background and cpu >= 80):
         return "CPU pressure"
-    # Current free memory already excludes resident allocations. Reserve startup peaks too.
-    ramp = sum(r["mb"] for r in running if now - r["started"] < 30)
-    reserve = policy.reserve_mib
-    if not running and row["priority"] <= 2 and now - row["created"] >= 90 and cpu < 80:
-        reserve = policy.reserve_mib // 2
-    if free < reserve + row["mb"] + ramp:
-        return "memory reserve"
+    if row["solo"]:
+        return ""
+    # Current free memory already excludes what running jobs have allocated.
+    reserved = sum(outstanding(r, now) for r in running)
+    if free < reserve_for(row, foreground, policy) + row["mb"] + reserved:
+        return MEMORY_RESERVE
     for r in running:
+        if row["gpu"] and r["gpu"]:
+            return "GPU job to finish"
         if set(row["drive"]) & set(r["drive"]):
             return "bulk disk I/O"
         if row["kind"] == r["kind"] and row["kind"] in policy.exclusive:
@@ -189,11 +297,37 @@ def fits(row, running, free, cpu, now, policy, *, quiet=False):
     return ""
 
 
+def reserve_for(row, foreground, policy):
+    """A lone foreground job may use half the reserve instead of leaving the PC idle."""
+    alone = not foreground and row["priority"] < BACKGROUND_PRIORITY
+    return policy.reserve_mib // 2 if alone else policy.reserve_mib
+
+
+def deserves_room(row, running, free, policy):
+    """Whether to stop smaller jobs overtaking this one, because finishing jobs will free enough."""
+    if (row["bypassed"] or 0) < policy.max_bypass or not running:
+        return False
+    freed = sum(r["used"] or 0 for r in running)
+    return free + freed >= reserve_for(row, [], policy) + row["mb"]
+
+
+def ranking(row, now):
+    return (
+        max(0, row["priority"] - int((now - row["created"]) / 120)),
+        row["created"],  # Reissued background tickets retain their original place.
+        row["id"],
+    )
+
+
 def admit(db, ident, cpu, policy, *, quiet=False):
     with tx(db):
-        reap(db)
-        _, slot, why = admit_one(db, {ident}, cpu, policy, quiet=quiet)
-        return slot, why
+        return admit_in_transaction(db, ident, cpu, policy, quiet=quiet)
+
+
+def admit_in_transaction(db, ident, cpu, policy, *, quiet=False):
+    reap(db)
+    _, slot, why = admit_one(db, {ident}, cpu, policy, quiet=quiet)
+    return slot, why
 
 
 def admit_one(db, candidates, cpu, policy, *, quiet=False):
@@ -201,38 +335,73 @@ def admit_one(db, candidates, cpu, policy, *, quiet=False):
     now = NOW()
     # Refresh every contender before ranking. A ticket from an older profile
     # has no separate request, so retain its original reservation as the floor.
-    kinds = db.execute("SELECT DISTINCT kind FROM tickets WHERE started IS NULL").fetchall()
+    kinds = db.execute(
+        "SELECT DISTINCT kind FROM tickets WHERE started IS NULL AND command_key IS NULL").fetchall()
     for (kind,) in kinds:
         peak = peak_estimate(db, kind)
         db.execute(
             """UPDATE tickets SET requested=coalesce(requested,mb),mb=max(coalesce(requested,mb),?)
-               WHERE kind=? AND started IS NULL AND mb!=max(coalesce(requested,mb),?)""",
+               WHERE kind=? AND started IS NULL AND command_key IS NULL
+               AND mb!=max(coalesce(requested,mb),?)""",
             (peak, kind, peak),
         )
+    keys = db.execute(
+        """SELECT DISTINCT command_key FROM tickets
+           WHERE started IS NULL AND command_key IS NOT NULL AND NOT claimed""")
+    for (command_key,) in keys.fetchall():
+        peak = measured_memory(db, command_key)
+        if peak:
+            db.execute(
+                """UPDATE tickets SET mb=? WHERE command_key=? AND started IS NULL
+                   AND NOT claimed AND mb!=?""", (peak, command_key, peak),
+            )
     rows, running_keys = ticket_snapshot(db)
     running = [r for r in rows if r["started"] is not None]
-    waiting = [r for r in rows if r["started"] is None and r["slot"] is None]
-    missing = candidates.difference(r["id"] for r in waiting)
+    pending = [r for r in rows if r["started"] is None and r["slot"] is None]
+    # An older launcher leaves solo NULL and cannot see an exclusive claim.
+    # Let it finish its own admission before allowing a solo job to start.
+    legacy_waiter = any(r["solo"] is None for r in pending)
+    missing = candidates.difference(r["id"] for r in pending)
     if missing:
         raise ProcessLookupError(next(iter(missing)))
-    # Elect the first eligible request under the admission lock. Only a running
-    # match can delay another ticket, regardless of their registration order.
-    for r in waiting:
+    # Even a suspended launcher must stop holding up other jobs at its deadline.
+    waiting = []
+    for r in pending:
+        limit = r["queue_timeout"] or policy.queue_timeout
+        if r["solo"] is not None and now - r["created"] >= limit:
+            if r["id"] in candidates:
+                raise QueueTimeout(
+                    f"Queue timeout after {limit}s waiting for admission "
+                    f"({r['mb']} MiB estimate). Command did not start.", r["id"],
+                )
+            continue
         if r["id"] in candidates and r["passed"]:
             return r["id"], SHARED, ""
+        if not r["solo"] and r["id"] in candidates:
+            # A measurement can be a one-off. Defer such a job with advice, but never reject it.
+            estimate = r["requested"] if r["command_key"] else r["mb"]
+            check_memory(estimate, policy, background=r["priority"] == 3, ident=r["id"])
+        waiting.append(r)
     free = available()
     reason = ""
-    for r in sorted(
-        waiting,
-        key=lambda x: (
-            max(0, x["priority"] - int((now - x["created"]) / 120)),
-            x["created"],  # Reissued background tickets retain their original place.
-            x["id"],
-        ),
-    ):
-        if r["passed"] or r["digest"] in running_keys:
+    overtaken = []
+    holding_room = False
+    for r in sorted(waiting, key=lambda x: ranking(x, now)):
+        if r["passed"] or r["check_key"] in running_keys:
             if r["id"] in candidates:
-                return None, None, "concurrent verification"
+                return None, None, JOINING
+            continue
+        # Stop refilling slots when a solo request reaches the front. The
+        # election and claim share a writer lock across all launchers.
+        if r["solo"] and legacy_waiter:
+            if r["id"] in candidates:
+                reason = "older launcher to finish admission"
+            continue
+        if r["solo"] and running:
+            return None, None, "active jobs to finish for solo execution"
+        if holding_room and r["priority"] > 1 and not r["solo"]:
+            if r["id"] in candidates and not reason:
+                reason = "larger job that has waited its turn"
             continue
         # Only the polling launcher can attest to its sustained load sample.
         # Older clients can still claim ordinary slots during a rolling upgrade.
@@ -240,19 +409,27 @@ def admit_one(db, candidates, cpu, policy, *, quiet=False):
         if why:
             if r["id"] in candidates and not reason:
                 reason = why
+            if why == MEMORY_RESERVE and r["priority"] < BACKGROUND_PRIORITY:
+                overtaken.append(r["id"])
+                holding_room = holding_room or deserves_room(r, running, free, policy)
             continue
         ident = r["id"]
         if ident not in candidates:
             return None, None, reason or "earlier eligible job"
         slots = len(policy.masks) + bool(policy.spare_mask)
-        slot = next(i for i in range(slots) if not any(x["slot"] == i for x in running))
+        slot = BACKGROUND if r["priority"] >= BACKGROUND_PRIORITY else next(
+            i for i in range(slots) if not any(x["slot"] == i for x in running))
         db.execute("UPDATE tickets SET started=?,slot=? WHERE id=?", (now, slot, ident))
+        db.executemany("UPDATE tickets SET bypassed=coalesce(bypassed,0)+1 WHERE id=?",
+                       [(i,) for i in overtaken])
         return ident, slot, ""
     return None, None, reason
 
 
-def wait(db, ident, policy):
+def wait(db, ident, policy, *, on_blocked=None):
+    """Poll until admitted. The callback gets the blocker and seconds waited, and may raise."""
     last = ""
+    began = time.monotonic()
     prev = system()
     low_since = None
     time.sleep(0.35)
@@ -265,12 +442,20 @@ def wait(db, ident, policy):
         elif low_since is None:
             low_since = now
         quiet = low_since is not None and now - low_since >= 10
-        slot, why = admit(db, ident, cpu, policy, quiet=quiet)
+        try:
+            slot, why = admit(db, ident, cpu, policy, quiet=quiet)
+        except QueueTimeout as exc:
+            if last:
+                raise QueueTimeout(f"{exc} Last blocker: {last}.", ident) from exc
+            raise
         if slot is not None:
             return slot
         if why != last:
             print("[workbudget] waiting for " + why, file=sys.stderr, flush=True)
             last = why
+            db.execute("UPDATE tickets SET blocker=? WHERE id=?", (why, ident))
+        if on_blocked:
+            on_blocked(why, time.monotonic() - began)
         time.sleep(1)
 
 
@@ -307,16 +492,78 @@ def record_completion(db, ident, rc, metrics, *, named=False, recovered=False, e
             ended = attempt["detected"]
             recovered = True
     recorded = db.execute(
-        f"""INSERT INTO history(kind,owner,wait,duration,rc,peak,cpu,reads,writes,ended,estimated)
-           SELECT kind,owner,started-created,?-started,?,?,?,?,?,?,? FROM {source}
-           WHERE id=? AND started IS NOT NULL""",
-        (ended, rc, *metrics, ended, recovered, ident),
+        f"""INSERT INTO history(kind,owner,wait,duration,rc,peak,cpu,reads,writes,ended,estimated,
+                               command,command_key,resident,blocker,mode)
+           SELECT s.kind,s.owner,s.started-s.created,?-s.started,?,?,?,?,?,?,?,
+                  t.command,t.command_key,t.resident,t.blocker,
+                  CASE WHEN t.slot=? THEN 'override' WHEN t.solo THEN 'solo'
+                       WHEN t.slot=? THEN 'background' ELSE 'queued' END
+           FROM {source} s LEFT JOIN tickets t ON t.id=s.id
+           WHERE s.id=? AND s.started IS NOT NULL""",
+        (ended, rc, *metrics, ended, recovered, OVERRIDE, BACKGROUND, ident),
     ).rowcount
     if named:
         db.execute("DELETE FROM attempts WHERE id=?", (ident,))
     db.execute("DELETE FROM tickets WHERE id=?", (ident,))
-    db.execute("DELETE FROM history WHERE id <= (SELECT max(id)-500 FROM history)")
+    trim_history(db)
     return bool(recorded)
+
+
+def trim_history(db):
+    db.execute("DELETE FROM history WHERE id <= (SELECT max(id) FROM history)-?", (HISTORY_LIMIT,))
+
+
+def record_unstarted(db, ident, rc, mode):
+    """Keep jobs that never ran in the history, or their waits would be invisible."""
+    now = NOW()
+    with tx(db):
+        db.execute(
+            """INSERT INTO history(kind,owner,wait,duration,rc,peak,cpu,reads,writes,ended,
+                                   command,command_key,blocker,mode)
+               SELECT kind,owner,?-created,0,?,0,0,0,0,?,command,command_key,blocker,? FROM tickets
+               WHERE id=? AND started IS NULL""",
+            (now, rc, now, mode, ident),
+        )
+        db.execute("DELETE FROM tickets WHERE id=?", (ident,))
+        trim_history(db)
+
+
+def keep_place(db, command_key, owner, created, seconds, bypassed=0):
+    """Let a deferred job resume its position, so polling agents are not starved."""
+    with tx(db):
+        db.execute("DELETE FROM deferrals WHERE expires<?", (NOW(),))
+        db.execute(
+            """INSERT INTO deferrals(command_key,owner,created,expires,bypassed) VALUES(?,?,?,?,?)
+               ON CONFLICT DO UPDATE SET created=min(created,excluded.created),
+               expires=max(expires,excluded.expires),bypassed=max(bypassed,excluded.bypassed)""",
+            (command_key, owner[:80], created, NOW() + seconds, bypassed or 0),
+        )
+
+
+def resume_place(db, command_key, owner):
+    """Claim a kept place in the caller's transaction. Return its first queue time and bypasses."""
+    row = db.execute(
+        """DELETE FROM deferrals WHERE command_key=? AND owner=? AND expires>=?
+           RETURNING created,bypassed""",
+        (command_key, owner[:80], NOW()),
+    ).fetchone()
+    return tuple(row) if row else (NOW(), 0)
+
+
+def report_usage(db, ident, used):
+    """Publish a running job's memory. A lost sample must never delay or stop the job."""
+    try:
+        timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
+        db.execute("PRAGMA busy_timeout=0")
+        try:
+            db.execute(
+                "UPDATE tickets SET used=?,resident=max(coalesce(resident,0),?) WHERE id=?",
+                (used, used, ident),
+            )
+        finally:
+            db.execute(f"PRAGMA busy_timeout={timeout}")
+    except sqlite3.Error:
+        pass  # The next sample replaces this one. A full disk is the job's own error to report.
 
 
 def status(db, policy):
@@ -328,28 +575,47 @@ def status(db, policy):
         tickets, running_keys = ticket_snapshot(db)
         inbox = db.execute("SELECT * FROM inbox ORDER BY first LIMIT 20").fetchall()
         history = db.execute("SELECT * FROM history ORDER BY id DESC LIMIT 8").fetchall()
-    spare = f"   spare threads {policy.spare_mask.bit_count()}" if policy.spare_mask else ""
+        day = db.execute(
+            """SELECT count(*) AS jobs, coalesce(sum(wait),0)/60 AS waited,
+               coalesce(sum(mode='deferred'),0) AS deferred,
+               coalesce(sum(mode='timeout'),0) AS timeouts,
+               coalesce(sum(mode='override'),0) AS overrides
+               FROM history WHERE ended>?""", (NOW() - 86400,)
+        ).fetchone()
+    spare = f"   spare threads {policy.threads(len(policy.masks))}" if policy.spare_mask else ""
     print(
         f"CPU {busy(prev)}%   available {available()} MiB   reserve {policy.reserve_mib} MiB   "
-        f"slots {len(policy.masks)}   threads/slot {policy.masks[0].bit_count()}{spare}   merged {merged}"
+        f"slots {len(policy.masks)}   threads/slot {policy.threads(0)}{spare}   merged {merged}"
     )
     for r in tickets:
         if birth(r["pid"]) not in (-1, r["born"]):
             continue
         label = f"slot {r['slot']}" if r["started"] is not None else "waiting"
-        if r["started"] is None and (r["passed"] or r["digest"] in running_keys):
+        if r["slot"] == OVERRIDE:
+            label = "override"
+        elif r["slot"] == BACKGROUND:
+            label = "background"
+        if r["started"] is None and (r["passed"] or r["check_key"] in running_keys):
             label = "joining verification"
+        if r["solo"]:
+            label += " solo"
         if r["started"] is None:
             label += " (" + str(r["mb"]) + " MiB requested)"
             elapsed = f"{int(NOW() - r['created'])}s"
+            if r["solo"] is not None:
+                elapsed += f"/{r['queue_timeout'] or policy.queue_timeout}s"
         else:
             elapsed = f"run {int(NOW() - r['started'])}s wait {int(r['started'] - r['created'])}s"
-        print(label, r["owner"], r["kind"], r["pid"], elapsed)
+        used = f" using {r['used']} of {r['mb']} MiB" if r["used"] is not None else ""
+        command = f" ({r['command']})" if r["command"] else ""
+        print(label, r["owner"], r["kind"] + command, r["pid"], elapsed + used)
     for r in inbox:
         print(
             "inbox", r["name"], "requests", r["seq"], "retry", r["failures"],
             "due", max(0, int(r["due"] - NOW())),
         )
+    print(f"Last 24h: {day['jobs']} jobs, {day['waited']:.0f} min waiting, "
+          f"{day['deferred']} deferred, {day['timeouts']} timed out, {day['overrides']} overrides")
     print("Recent work          wait/s run/s exit peak/MiB cpu/s read/MiB write/MiB")
     for r in history:
         duration = ("~" if r["estimated"] else "") + f"{r['duration']:.0f}"

@@ -14,14 +14,28 @@ from . import config, queue, runner, worker
 def parser():
     cli = argparse.ArgumentParser(prog="workbudget", description=__doc__)
     commands = cli.add_subparsers(required=True, dest="action")
-    run = commands.add_parser("run", help="wait for capacity and run a command")
-    run.add_argument("--kind", help="workload name for exclusivity and memory estimates")
-    run.add_argument("--memory", type=int, help="estimated peak memory in MiB")
-    run.add_argument("--drives", default="", help="drive letters to reserve, e.g. CD")
-    run.add_argument("--blocking", action="store_true", help="prioritise an urgent job")
+    run = commands.add_parser(
+        "run", help="run a command, or exit 75 with advice if it would wait too long",
+        allow_abbrev=False,
+    )
+    add_job_options(run)
+    mode = run.add_mutually_exclusive_group()
+    mode.add_argument("--solo", action="store_true",
+                      help="run alone and let Windows manage memory, including paging")
+    mode.add_argument("--override", action="store_true", help=runner.OVERRIDE_WARNING)
+    run.add_argument("--wait", action="store_true",
+                     help="stay in the queue until the job starts or its queue timeout passes")
+    run.add_argument("--queue-timeout", type=int,
+                     help="maximum admission wait in seconds, implies --wait")
     run.add_argument("--timeout", type=int, default=2700, help="execution limit in seconds")
-    run.add_argument("owner", help="label shown in status")
-    run.add_argument("command", nargs=argparse.REMAINDER, help="executable and arguments")
+    check = commands.add_parser(
+        "check", help="say whether a command could start now, and what to do if not",
+        allow_abbrev=False,
+    )
+    add_job_options(check)
+    for command in (run, check):
+        command.add_argument("owner", help="label shown in status")
+        command.add_argument("command", nargs=argparse.REMAINDER, help="executable and arguments")
     status = commands.add_parser("status", help="show capacity, queue and recent work")
     status.add_argument("--watch", action="store_true", help="refresh every five seconds")
     enqueue = commands.add_parser("enqueue", help="queue a named task from config.toml")
@@ -32,6 +46,14 @@ def parser():
     )
     cancel.add_argument("name")
     return cli
+
+
+def add_job_options(command):
+    command.add_argument("--kind", help="workload name for exclusivity")
+    command.add_argument("--memory", type=int, help="estimated peak memory in MiB")
+    command.add_argument("--drives", default="", help="drive letters to reserve, e.g. CD")
+    command.add_argument("--gpu", action="store_true", help="take turns with other GPU jobs")
+    command.add_argument("--blocking", action="store_true", help="prioritise an urgent job")
 
 
 def main():
@@ -52,21 +74,26 @@ def _main():
                 )
         cli = parser()
         args = cli.parse_args()
-        if args.action == "run":
+        if args.action in ("run", "check"):
             if not args.command:
-                cli.error("run requires a command after the owner")
+                cli.error(f"{args.action} requires a command after the owner")
             if args.kind is not None:
                 config.label(args.kind)
             if args.memory is not None:
                 config.number(args.memory, "memory")
-            # Windows waits take a DWORD in milliseconds. 0xFFFFFFFF means infinite.
-            config.number(args.timeout, "timeout", high=0xFFFFFFFE // 1000)
+            if args.action == "run":
+                if args.queue_timeout is not None:
+                    config.number(args.queue_timeout, "queue-timeout")
+                # Windows waits take a DWORD in milliseconds. 0xFFFFFFFF means infinite.
+                config.number(args.timeout, "timeout", high=0xFFFFFFFE // 1000)
             args.drives = config.drives(args.drives)
         root = config.home()
         policy, tasks = config.load(root)
         with closing(queue.connect(root)) as db:
             if args.action == "run":
                 return runner.foreground(db, policy, args)
+            if args.action == "check":
+                return runner.check(db, policy, args)
             if args.action == "status":
                 if hasattr(sys.stdout, "reconfigure"):
                     sys.stdout.reconfigure(errors="backslashreplace")
@@ -77,6 +104,10 @@ def _main():
                         return 0
                     time.sleep(5)
             if args.action == "enqueue":
+                task = tasks.get(args.name)
+                if task and not task.solo:
+                    estimate = max(task.memory_mib, queue.peak_estimate(db, task.kind))
+                    queue.check_memory(estimate, policy, background=True)
                 worker.enqueue(db, tasks, args.name)
                 print(f"Queued {args.name}. Run 'workbudget drain' to process pending tasks.")
                 return 0
@@ -107,6 +138,9 @@ def _main():
             return worker.serve(db, policy, tasks)
     except KeyboardInterrupt:
         return 130
+    except queue.QueueTimeout as exc:
+        print(f"workbudget: {exc}", file=sys.stderr)
+        return 125
     except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
         print(f"workbudget: {exc}", file=sys.stderr)
         return 1

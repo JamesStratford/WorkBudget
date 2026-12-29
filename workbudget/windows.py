@@ -7,6 +7,7 @@ import sys
 import time
 from contextlib import contextmanager
 from ctypes import wintypes as W
+from collections.abc import Callable
 from dataclasses import dataclass
 
 if sys.platform != "win32" or C.sizeof(C.c_void_p) != 8:
@@ -91,6 +92,12 @@ def partitions(mask, slots, threads):
     return [sum(bits[i * width : (i + 1) * width]) for i in range(count)]
 
 
+def shared_pool(mask, desktop_threads):
+    """Leave the highest processors free for the desktop, if there are any to spare."""
+    bits = [1 << i for i in range(mask.bit_length()) if mask & (1 << i)]
+    return sum(bits[: max(1, len(bits) - desktop_threads)])
+
+
 def physical_mib():
     memory = (C.c_uint64 * 8)()
     memory[0] = 64
@@ -122,10 +129,59 @@ class Job:
     handle: int
     finished: int | None = None
     cancel: int | None = None
+    on_sample: Callable[[int], None] | None = None  # Receives resident MiB while running.
 
     def check_cancelled(self):
         if self.cancel and K.WaitForSingleObject(self.cancel, 0) == 0:
             raise KeyboardInterrupt
+
+
+class MemoryCounters(C.Structure):
+    """PROCESS_MEMORY_COUNTERS_EX2. Windows versions before 22H2 reject its size."""
+
+    _fields_ = [
+        ("cb", W.DWORD), ("faults", W.DWORD), ("peak_resident", C.c_size_t),
+        ("resident", C.c_size_t), ("other", C.c_size_t * 7),
+        ("private_resident", C.c_size_t), ("shared_commit", C.c_uint64),
+    ]
+
+
+MAX_JOB_PROCESSES = 1024
+
+
+class ProcessIds(C.Structure):
+    _fields_ = [
+        ("assigned", W.DWORD), ("listed", W.DWORD), ("ids", C.c_size_t * MAX_JOB_PROCESSES),
+    ]
+
+
+K.K32GetProcessMemoryInfo.argtypes = [W.HANDLE, C.c_void_p, W.DWORD]
+
+
+def resident_bytes(pid):
+    process = K.OpenProcess(0x1000, False, pid)
+    if not process:
+        return 0
+    try:
+        # Private pages alone avoid counting shared libraries once per process.
+        counters = MemoryCounters()
+        for size in (C.sizeof(MemoryCounters), MemoryCounters.private_resident.offset):
+            counters.cb = size
+            if K.K32GetProcessMemoryInfo(process, C.byref(counters), size):
+                return counters.private_resident or counters.resident
+        return 0
+    finally:
+        K.CloseHandle(process)
+
+
+def resident_mib(job):
+    """Physical memory in use. A job's peak commit can be several times larger."""
+    processes = ProcessIds()
+    if not K.QueryInformationJobObject(
+        job, 3, C.byref(processes), C.sizeof(processes), None
+    ) and C.get_last_error() != 234:  # ERROR_MORE_DATA still fills the list.
+        return 0
+    return sum(resident_bytes(pid) for pid in processes.ids[:processes.listed]) >> 20
 
 
 @contextmanager
@@ -196,6 +252,8 @@ K.CreateProcessW.argtypes = [
 PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x2000D
 EXTENDED_STARTUPINFO_PRESENT = 0x80000
 CREATE_UNICODE_ENVIRONMENT = 0x400
+FIRST_SAMPLE_SECONDS = 0.3
+SAMPLE_SECONDS = 2
 
 
 @contextmanager
@@ -241,8 +299,12 @@ def execute(job, cmd, env, cwd, timeout):
                 raise C.WinError(C.get_last_error())
         # Return to Python regularly to deliver Ctrl+C even if the child ignores it.
         deadline = time.monotonic() + timeout
+        next_sample = time.monotonic() + FIRST_SAMPLE_SECONDS
         while True:
             job.check_cancelled()
+            if job.on_sample and time.monotonic() >= next_sample:
+                job.on_sample(resident_mib(job.handle))
+                next_sample = time.monotonic() + SAMPLE_SECONDS
             remaining = max(0, math.ceil((deadline - time.monotonic()) * 1000))
             status = _winapi.WaitForSingleObject(process.hProcess, min(100, remaining))
             if status != _winapi.WAIT_TIMEOUT:

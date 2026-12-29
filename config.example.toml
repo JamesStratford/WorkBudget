@@ -2,10 +2,15 @@
 # Omit an option to keep its default.
 [limits]
 slots = 2
-threads = 4
+# cpu = "shared"  # Or "pinned" to give each slot its own CPUs.
+# threads = 8  # Thread count each job is told to use. Defaults to half the logical CPUs.
+# desktop_threads = 2  # Logical CPUs that foreground jobs never use.
 # spare_threads = 2  # Optional extra slot for small foreground builds and tests.
 exclusive = ["blender", "index"]
 # reserve_mib = 4096
+# patience = 120  # Longest forecast wait in seconds before a job reports back with exit 75.
+# max_bypass = 2  # Times smaller jobs can pass one that is short of memory.
+# queue_timeout = 900  # Seconds to wait for admission, separate from runtime.
 
 # Uncomment only after adjusting paths to trusted local files.
 # [tasks.refresh]
@@ -14,6 +19,7 @@ exclusive = ["blender", "index"]
 # kind = "index"
 # drives = "D"
 # memory_mib = 1024
+# solo = true  # Wait for other jobs to finish and let Windows manage memory.
 # delay = 10
 # cooldown = 60
 # after = []

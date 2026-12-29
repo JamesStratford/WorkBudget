@@ -22,7 +22,7 @@ class Commands(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="budget tests ")))
         self.env = dict(os.environ, WORKBUDGET_HOME=str(self.home))
         self.env.pop("WORKBUDGET_ACTIVE", None)
-        self.settings = "[limits]\nreserve_mib=0\nslots=1\nthreads=1\n"
+        self.settings = '[limits]\nreserve_mib=0\nslots=1\nthreads=1\ncpu="pinned"\n'
         self.config = self.home / "config.toml"
         self.config.write_text(self.settings, encoding="utf8")
 
@@ -139,6 +139,68 @@ raise SystemExit(cli.main())
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("4294967", result.stderr)
         self.assertFalse((self.home / "ran").exists())
+
+    def test_oversized_request_and_explicit_solo(self):
+        args = ["--memory", "99999999", "large", sys.executable, "-c", "print(123)"]
+        result = self.cli("run", *args)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("physical RAM", result.stderr)
+        self.assertIn("--solo", result.stderr)
+        self.assertFalse(self.history())
+        result = self.cli("run", "--solo", *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "123")
+
+    def test_queue_deadline_is_independent_and_cleans_up(self):
+        self.config.write_text(self.settings + "queue_timeout=60\n")
+        with closing(queue.connect(self.home)) as db:
+            blocker = queue.ticket(db, "tests", "active", 1, 1, "")
+            db.execute("UPDATE tickets SET started=created,slot=0")
+            result = self.cli("run", "--queue-timeout", "1", "--timeout", "30",
+                              "blocked", sys.executable, "-c", "print(123)")
+            self.assertEqual(result.returncode, 125, result.stderr)
+            self.assertIn("Queue timeout", result.stderr)
+            self.assertIn("all slots occupied", result.stderr)
+            self.assertFalse(result.stdout)
+            self.assertIn("Option 1", result.stderr)
+            self.assertEqual(self.history(), [("build", 125, 0)])
+            self.assertEqual([r[0] for r in db.execute("SELECT id FROM tickets")], [blocker])
+        self.assertNotEqual(self.cli("run", "--queue-timeout", "0", "x", "bad").returncode, 0)
+
+    def test_override_bypasses_admission_but_keeps_cpu_limits_and_accounting(self):
+        code = """
+import os
+from workbudget import config, queue, windows
+print('CPU limits', windows.affinity().bit_count(), os.environ['OMP_NUM_THREADS'])
+root = config.home()
+queue.status(queue.connect(root), config.load(root)[0])
+raise SystemExit(7)
+"""
+        with closing(queue.connect(self.home)) as db:
+            blocker = queue.ticket(db, "blender", "active", 2, 128, "D", solo=True)
+            db.execute("UPDATE tickets SET started=created,slot=0")
+            result = self.cli(
+                "run", "--override", "--kind", "blender", "--drives", "D",
+                "--memory", "99999999", "--queue-timeout", "1", "urgent", sys.executable, "-c", code,
+            )
+            self.assertEqual(result.returncode, 7, result.stderr)
+            self.assertIn("WARNING", result.stderr)
+            self.assertIn("other agents", result.stderr)
+            self.assertIn("workstation capacity", result.stderr)
+            self.assertIn("CPU limits 1 1", result.stdout)
+            self.assertIn("override urgent blender", result.stdout)
+            self.assertIn("slot 0 solo active", result.stdout)
+            self.assertEqual([r[0] for r in db.execute("SELECT id FROM tickets")], [blocker])
+            self.assertEqual(tuple(db.execute("SELECT wait,rc FROM history").fetchone()), (0, 7))
+
+    def test_override_requires_explicit_choice_and_preserves_execution_timeout(self):
+        for flags in (["--solo", "--override"], ["--over"]):
+            result = self.cli("run", *flags, "urgent", sys.executable, "-c", "pass")
+            self.assertEqual(result.returncode, 2, result.stderr)
+        result = self.cli("run", "--override", "--timeout", "1", "urgent", sys.executable,
+                          "-c", "import time; time.sleep(30)")
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertEqual(self.history()[0][1], 124)
 
     def test_child_is_confined_at_first_instruction_after_creation(self):
         # Inspect ownership at the first point Python could handle an interrupt.
@@ -365,6 +427,33 @@ finally:
                 self.assertEqual(worker.serve(db, policy, tasks), 0)
             order = db.execute("SELECT owner FROM history ORDER BY id").fetchall()
             self.assertEqual([r[0] for r in order], ["small", "large"])
+
+    def test_named_solo_and_rejection(self):
+        self.add_task("huge", "pass", memory=99999999)
+        self.assertIn("solo = true", self.cli("enqueue", "huge").stderr)
+        with self.config.open("a") as f:
+            f.write("solo=true\n")
+        self.assertEqual(self.cli("enqueue", "huge").returncode, 0)
+        self.assertEqual(self.cli("drain").returncode, 0)
+        self.assertEqual(self.history()[0][:2], ("huge", 0))
+
+    def test_drain_preserves_expired_task_and_runs_independent_work(self):
+        self.config.write_text(self.settings + "queue_timeout=30\n")
+        for name in ("first", "post", "other"):
+            self.add_task(name, "pass")
+            if name == "post":
+                with self.config.open("a") as f:
+                    f.write('after=["first"]\n')
+            self.assertEqual(self.cli("enqueue", name).returncode, 0)
+        with closing(queue.connect(self.home)) as db:
+            queue.put(db, "waiting:first", time.time() - 31)
+            result = self.cli("drain")
+            self.assertEqual(result.returncode, 125, result.stderr)
+            self.assertIn("first remains pending", result.stderr)
+            self.assertEqual([r[0] for r in self.history()], ["other"])
+            self.assertFalse(queue.stat(db, "waiting:first"))
+            self.assertEqual(self.cli("drain").returncode, 0)
+            self.assertEqual([r[0] for r in self.history()], ["other", "first", "post"])
 
     def test_unconfigured_task_does_not_block_valid_work(self):
         self.add_task("removed", "pass")
