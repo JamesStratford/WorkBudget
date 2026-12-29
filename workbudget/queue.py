@@ -42,8 +42,8 @@ def connect(root):
 
 
 @contextmanager
-def tx(db):
-    db.execute("BEGIN IMMEDIATE")
+def tx(db, *, write=True):
+    db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
     try:
         yield
         db.commit()
@@ -105,32 +105,41 @@ def fits(row, running, free, cpu, now, policy):
 
 
 def admit(db, ident, cpu, policy):
-    now = NOW()
     with tx(db):
         reap(db)
-        rows = list(db.execute("SELECT * FROM tickets ORDER BY id"))
-        running = [r for r in rows if r["started"]]
-        waiting = [r for r in rows if not r["started"] and r["slot"] is None]
-        if not any(r["id"] == ident for r in waiting):
-            raise ProcessLookupError(ident)
-        free = available()
-        for r in sorted(
-            waiting,
-            key=lambda x: (max(0, x["priority"] - int((now - x["created"]) / 120)), x["id"]),
-        ):
-            why = fits(r, running, free, cpu, now, policy)
-            if why:
-                if r["id"] == ident:
-                    return None, why
-                continue
-            if r["id"] != ident:
-                return None, "earlier eligible job"
-            slot = next(
-                i for i in range(len(policy.masks)) if not any(x["slot"] == i for x in running)
-            )
-            db.execute("UPDATE tickets SET started=?,slot=? WHERE id=?", (now, slot, ident))
-            return slot, ""
-    raise RuntimeError("ticket disappeared")
+        _, slot, why = admit_one(db, {ident}, cpu, policy)
+        return slot, why
+
+
+def admit_one(db, candidates, cpu, policy):
+    """Claim at most one candidate in the caller's admission transaction."""
+    now = NOW()
+    rows = list(db.execute("SELECT * FROM tickets ORDER BY id"))
+    running = [r for r in rows if r["started"]]
+    waiting = [r for r in rows if not r["started"] and r["slot"] is None]
+    missing = candidates.difference(r["id"] for r in waiting)
+    if missing:
+        raise ProcessLookupError(next(iter(missing)))
+    free = available()
+    reason = ""
+    for r in sorted(
+        waiting,
+        key=lambda x: (max(0, x["priority"] - int((now - x["created"]) / 120)), x["id"]),
+    ):
+        why = fits(r, running, free, cpu, now, policy)
+        if why:
+            if r["id"] in candidates and not reason:
+                reason = why
+            continue
+        ident = r["id"]
+        if ident not in candidates:
+            return None, None, reason or "earlier eligible job"
+        slot = next(
+            i for i in range(len(policy.masks)) if not any(x["slot"] == i for x in running)
+        )
+        db.execute("UPDATE tickets SET started=?,slot=? WHERE id=?", (now, slot, ident))
+        return ident, slot, ""
+    return None, None, reason
 
 
 def wait(db, ident, policy):
@@ -151,44 +160,51 @@ def wait(db, ident, policy):
 
 def complete(db, ident, rc, metrics=(0, 0, 0, 0)):
     with tx(db):
-        db.execute(
-            """INSERT INTO history(kind,owner,wait,duration,rc,peak,cpu,reads,writes,ended)
-         SELECT kind,owner,started-created,?-started,?,?,?,?,?,? FROM tickets WHERE id=? AND started IS NOT NULL""",
-            (NOW(), rc, *metrics, NOW(), ident),
-        )
-        db.execute("DELETE FROM tickets WHERE id=?", (ident,))
-        db.execute("DELETE FROM history WHERE id <= (SELECT max(id)-500 FROM history)")
+        record_completion(db, ident, rc, metrics)
+
+
+def record_completion(db, ident, rc, metrics):
+    """Record history and release the ticket inside the caller's transaction."""
+    db.execute(
+        """INSERT INTO history(kind,owner,wait,duration,rc,peak,cpu,reads,writes,ended)
+           SELECT kind,owner,started-created,?-started,?,?,?,?,?,? FROM tickets
+           WHERE id=? AND started IS NOT NULL""",
+        (NOW(), rc, *metrics, NOW(), ident),
+    )
+    db.execute("DELETE FROM tickets WHERE id=?", (ident,))
+    db.execute("DELETE FROM history WHERE id <= (SELECT max(id)-500 FROM history)")
 
 
 def status(db, policy):
     prev = system()
     time.sleep(0.25)
+    # Release the snapshot before writing to a potentially blocked terminal.
+    with tx(db, write=False):
+        merged = int(stat(db, "merged"))
+        tickets = db.execute("SELECT * FROM tickets").fetchall()
+        inbox = db.execute("SELECT * FROM inbox ORDER BY first LIMIT 20").fetchall()
+        history = db.execute("SELECT * FROM history ORDER BY id DESC LIMIT 8").fetchall()
     print(
-        f"CPU {busy(prev)}%   available {available()} MiB   reserve {policy.reserve_mib} MiB   slots {len(policy.masks)}   threads/slot {policy.masks[0].bit_count()}   merged {int(stat(db, 'merged'))}"
+        f"CPU {busy(prev)}%   available {available()} MiB   reserve {policy.reserve_mib} MiB   "
+        f"slots {len(policy.masks)}   threads/slot {policy.masks[0].bit_count()}   merged {merged}"
     )
-    with tx(db):
-        for r in db.execute("SELECT * FROM tickets"):
-            if birth(r["pid"]) not in (-1, r["born"]):
-                continue
-            label = f"slot {r['slot']}" if r["started"] else "waiting"
-            if r["slot"] == -1:
-                label = "joining verification"
-            if not r["started"]:
-                label += " (" + str(r["mb"]) + " MiB requested)"
-            print(label, r["owner"], r["kind"], r["pid"], str(int(NOW() - r["created"])) + "s")
-        for r in db.execute("SELECT * FROM inbox ORDER BY first LIMIT 20"):
-            print(
-                "inbox",
-                r["name"],
-                "requests",
-                r["seq"],
-                "retry",
-                r["failures"],
-                "due",
-                max(0, int(r["due"] - NOW())),
-            )
-        print("Recent work          wait/s run/s exit peak/MiB cpu/s read/MiB write/MiB")
-        for r in db.execute("SELECT * FROM history ORDER BY id DESC LIMIT 8"):
-            print(
-                f"{r['kind']:20} {r['wait']:5.0f} {r['duration']:5.0f} {r['rc']:4} {r['peak']:8} {r['cpu']:5.1f} {r['reads']:8} {r['writes']:8}"
-            )
+    for r in tickets:
+        if birth(r["pid"]) not in (-1, r["born"]):
+            continue
+        label = f"slot {r['slot']}" if r["started"] else "waiting"
+        if r["slot"] == -1:
+            label = "joining verification"
+        if not r["started"]:
+            label += " (" + str(r["mb"]) + " MiB requested)"
+        print(label, r["owner"], r["kind"], r["pid"], str(int(NOW() - r["created"])) + "s")
+    for r in inbox:
+        print(
+            "inbox", r["name"], "requests", r["seq"], "retry", r["failures"],
+            "due", max(0, int(r["due"] - NOW())),
+        )
+    print("Recent work          wait/s run/s exit peak/MiB cpu/s read/MiB write/MiB")
+    for r in history:
+        print(
+            f"{r['kind']:20} {r['wait']:5.0f} {r['duration']:5.0f} {r['rc']:4} "
+            f"{r['peak']:8} {r['cpu']:5.1f} {r['reads']:8} {r['writes']:8}"
+        )

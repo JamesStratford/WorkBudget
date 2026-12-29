@@ -2,6 +2,7 @@
 
 import json
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -10,8 +11,9 @@ import time
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
-from workbudget import windows
+from workbudget import config, queue, windows, worker
 
 
 class Commands(unittest.TestCase):
@@ -60,6 +62,19 @@ class Commands(unittest.TestCase):
             self.cli("run", "--memory", "32", "owner", "no-such-binary-987.exe").returncode, 127
         )
         self.assertEqual(self.cli("enqueue", "unknown").returncode, 1)
+
+    def test_windows_exit_code_keeps_high_bit(self):
+        result = self.cli(
+            "run",
+            "--memory",
+            "32",
+            "crash",
+            sys.executable,
+            "-c",
+            "import ctypes; ctypes.windll.kernel32.ExitProcess(0xC0000005)",
+        )
+        self.assertEqual(result.returncode, 0xC0000005, result.stderr)
+        self.assertEqual(self.history()[0][1], 0xC0000005)
 
     def test_timeout_releases_descendants(self):
         code = (
@@ -110,22 +125,69 @@ class Commands(unittest.TestCase):
             self.assertGreaterEqual(second[0] - second[1], first[0] - 0.01)
             self.assertEqual(db.execute("SELECT count(*) FROM tickets").fetchone()[0], 0)
 
-    def test_named_task_only_runs_once(self):
-        command = [
-            sys.executable,
-            "-I",
-            "-c",
-            "from pathlib import Path;Path('ok').write_text('done')",
-        ]
-        self.config.write_text(
-            self.settings
-            + "\n[tasks.example]\ncommand="
-            + json.dumps(command)
-            + "\ncwd="
-            + json.dumps(str(self.home))
-            + "\ndelay=0\nmemory_mib=32\n",
-            encoding="utf8",
+    def add_task(self, name, code, memory=32):
+        command = [sys.executable, "-I", "-c", code]
+        with self.config.open("a", encoding="utf8") as f:
+            f.write(f"\n[tasks.{name}]\ncommand={json.dumps(command)}\n")
+            f.write(f"cwd={json.dumps(str(self.home))}\ndelay=0\nmemory_mib={memory}\n")
+
+    def test_blocked_task_does_not_stall_smaller_task(self):
+        self.add_task("large", "pass", memory=4096)
+        self.add_task("small", "pass")
+        policy, tasks = config.load(self.home)
+        with closing(queue.connect(self.home)) as db, patch.dict(os.environ, self.env):
+            worker.enqueue(db, tasks, "large")
+            worker.enqueue(db, tasks, "small")
+            # Only the smaller task fits in the first admission cycle.
+            with patch.object(queue, "available", side_effect=[512, 16384, 16384]), patch.object(
+                queue, "busy", return_value=0
+            ):
+                self.assertEqual(worker.serve(db, policy, tasks), 0)
+            order = db.execute("SELECT owner FROM history ORDER BY id").fetchall()
+            self.assertEqual([r[0] for r in order], ["small", "large"])
+
+    def test_restart_does_not_repeat_live_task(self):
+        self.config.write_text(self.settings.replace("slots=1", "slots=2"), encoding="utf8")
+        self.add_task(
+            "example",
+            """
+import os, time
+from pathlib import Path
+Path(f'{os.getpid()}.started').touch()
+deadline = time.monotonic() + 30
+while not Path('release').exists() and time.monotonic() < deadline:
+    time.sleep(0.05)
+""",
         )
+        self.assertEqual(self.cli("enqueue", "example").returncode, 0)
+        with closing(queue.connect(self.home)) as db:
+            with subprocess.Popen([sys.executable, "-m", "workbudget", "drain"], env=self.env) as p:
+                try:
+                    deadline = time.monotonic() + 30
+                    while not list(self.home.glob("*.started")):
+                        self.assertIsNone(p.poll())
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(0.05)
+                    # A venv may give Popen the redirector PID instead of the dispatcher PID.
+                    pid = int(queue.stat(db, "worker"))
+                    self.assertGreater(pid, 0)
+                    self.assertEqual(windows.birth(pid), queue.stat(db, "born"))
+                    os.kill(pid, signal.SIGTERM)
+                    p.wait(timeout=5)
+                    self.assertTrue(db.execute("SELECT 1 FROM tickets").fetchone())
+                    self.assertEqual(self.cli("forget", "example").returncode, 1)
+                finally:
+                    (self.home / "release").touch()
+                    if p.poll() is None:
+                        p.kill()
+            result = self.cli("drain")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(list(self.home.glob("*.started"))), 1)
+            self.assertEqual(len(self.history()), 1)
+            self.assertFalse(db.execute("SELECT 1 FROM inbox").fetchone())
+
+    def test_named_task_only_runs_once(self):
+        self.add_task("example", "from pathlib import Path;Path('ok').write_text('done')")
         for _ in range(3):
             result = self.cli("enqueue", "example")
             self.assertEqual(result.returncode, 0, result.stderr)
