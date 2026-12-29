@@ -130,10 +130,10 @@ def uses_gpu(cmd):
     return tool == "blender" or (tool == "ffmpeg" and any("_nvenc" in arg for arg in cmd))
 
 
-def explain_not_started(db, ident, policy, blocker, rc):
-    """Return the reason and the caller's options, and how long to keep its place."""
+def explain_not_started(db, ident, policy, blocker, rc, *, queued=True):
+    """Return the reason and the caller's options, and how long to keep its place if it queued."""
     situation = advice.Situation(db, ident, policy)
-    kept = advice.place_kept(situation) if rc == DEFERRED_EXIT else 0
+    kept = advice.place_kept(situation) if queued and rc == DEFERRED_EXIT else 0
     lines = [f"NOT STARTED (exit {rc}). Your command did not run and changed nothing."]
     lines += situation.explain(blocker) + situation.options(blocker, kept)
     return lines, kept
@@ -193,7 +193,7 @@ def check(db, policy, args):
             slot, blocker = admit_in_transaction(db, ident, cpu, policy)
             if slot is None:
                 rc = DEFERRED_EXIT
-                lines, _ = explain_not_started(db, ident, policy, blocker, rc)
+                lines, _ = explain_not_started(db, ident, policy, blocker, rc, queued=False)
             raise Preview
     except Preview:
         pass
