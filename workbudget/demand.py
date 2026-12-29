@@ -11,6 +11,7 @@ RECENT_RUNS = 10
 SIMILAR_RUNS = 3  # Fewer runs of other commands with the same label say too little.
 SETTLED_SECONDS = 20  # A job's first seconds, such as a package restore, are not typical.
 LIGHT_DISK_MIB_S = 10
+BACKGROUND_DISK_PATIENCE = 300
 
 
 def sustained(rates):
@@ -30,11 +31,12 @@ def expected(db, kind, command, command_key):
     if not command_key:
         lookups = [("kind", kind, SIMILAR_RUNS)]
     for column, value, enough in lookups:
-        # Runs recorded before sampling began still have a usable average.
+        # Runs recorded before sampling began still have a usable average. A quick failure,
+        # such as a compile error, says nothing about a full run.
         runs = db.execute(
             f"""SELECT coalesce(threads,cpu/duration),coalesce(disk,(reads+writes)/duration)
-                FROM history WHERE {column}=? AND duration>0 AND cpu>0
-                ORDER BY id DESC LIMIT ?""", (value, RECENT_RUNS),
+                FROM history WHERE {column}=? AND duration>0 AND cpu>0 AND (rc=0 OR duration>=?)
+                ORDER BY id DESC LIMIT ?""", (value, SETTLED_SECONDS, RECENT_RUNS),
         ).fetchall()
         if value and len(runs) >= enough:
             return sustained(r[0] for r in runs), sustained(r[1] for r in runs)
@@ -88,7 +90,13 @@ def cpu_share(row, now, policy):
 
 def cpu_blocker(row, foreground, cpu, now, policy):
     """Why this job may not run beyond the normal slots."""
-    if row["threads"] is None or len(foreground) >= policy.max_jobs:
+    if row["threads"] is None:
+        # Measured jobs cannot use up the normal slots or the last place. Otherwise a steady
+        # stream of them would keep a new command from ever running and being measured.
+        unmeasured = sum(r["threads"] is None for r in foreground)
+        full = unmeasured >= len(policy.masks) or len(foreground) >= policy.max_jobs
+        return OCCUPIED if full else ""
+    if len(foreground) >= policy.max_jobs - 1:
         return OCCUPIED
     share = cpu_share(row, now, policy)
     committed = sum(cpu_share(r, now, policy) for r in foreground)
@@ -97,11 +105,21 @@ def cpu_blocker(row, foreground, cpu, now, policy):
     return "" if share <= min(policy.cpu_budget - committed, idle) else CPU_FULL
 
 
+def heavy_disk(row, now):
+    """Expected MiB/s, or 0 where it is unknown or too little to matter."""
+    rate = current(row, now)[1] or 0
+    return rate if row["volume"] and rate >= LIGHT_DISK_MIB_S else 0
+
+
 def disk_blocker(row, others, now, policy):
     """Why this job may not share its drive. A job alone on its drive always may."""
-    rate = current(row, now)[1]
-    if rate is None or rate < LIGHT_DISK_MIB_S or not row["volume"]:
-        return ""
-    sharing = [current(r, now)[1] or 0 for r in others if r["volume"] == row["volume"]]
-    busy = sum(r for r in sharing if r >= LIGHT_DISK_MIB_S)
-    return DISK_FULL if busy and busy + rate > policy.disk_mib_s else ""
+    rate = heavy_disk(row, now)
+    busy = sum(heavy_disk(r, now) for r in others if r["volume"] == row["volume"])
+    return DISK_FULL if rate and busy and busy + rate > policy.disk_mib_s else ""
+
+
+def competes(row, blocked, why, now):
+    """Whether starting this job uses what the blocked one is waiting for."""
+    if why != DISK_FULL:
+        return True
+    return bool(heavy_disk(row, now)) and row["volume"] == blocked["volume"]

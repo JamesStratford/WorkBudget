@@ -126,10 +126,10 @@ WorkBudget samples each job's threads, disk traffic and memory every two seconds
 | `packing` | Behaviour |
 | --- | --- |
 | `"shadow"` | The default. Admission does not change. `workbudget status` estimates the waiting that packing would have avoided, and counts the jobs it would have held for a disk. |
-| `"on"` | Measured jobs can start beyond `slots`, up to `max_jobs`, while their predicted threads fit the shared CPUs and the CPU has that much idle capacity. The memory rules still apply. Jobs moving 10 MiB/s or more share a drive only up to `disk_mib_s` together. |
+| `"on"` | Measured jobs can start beyond `slots`, up to one less than `max_jobs`, while their predicted threads fit the shared CPUs and the CPU has that much idle capacity. The memory rules still apply. Jobs moving 10 MiB/s or more share a drive only up to `disk_mib_s` together. |
 | `"off"` | Neither act nor estimate. Required with `cpu = "pinned"`. |
 
-A job with no usable history still needs one of the ordinary slots. A job alone on its drive is never held for the disk, and foreground jobs never wait for the disk use of background tasks. The drive is the one holding the working folder. Disk rates include cached files and pipes, so they can overstate the load on the drive. History also stores how busy the drive was during each job, including use by other programs.
+At most `slots` jobs with no usable history run at once. Measured jobs cannot take those places, or the last of `max_jobs`, so a new command gets its turn. A run that failed within 20 seconds is not used for prediction. A job alone on its drive is never held for the disk, and foreground jobs never wait for the disk use of background tasks. The drive is the one holding the working folder. Disk rates include cached files and pipes, so they can overstate the load on the drive. History also stores how busy the drive was during each job, including use by other programs.
 
 ## Coalesce background work
 

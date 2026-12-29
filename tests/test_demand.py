@@ -13,6 +13,7 @@ from unittest.mock import patch
 from workbudget import config, demand, queue, runner, windows
 
 LIGHT, HEAVY_DISK = (1.5, 5), (1.5, 300)
+HELD = "larger job that has waited its turn"
 
 
 class PackingCase(unittest.TestCase):
@@ -53,10 +54,12 @@ class PackingCase(unittest.TestCase):
 
 class Packing(PackingCase):
     def test_light_jobs_run_beyond_the_slots_up_to_the_limit(self):
-        self.running(*"abcdef", uses=LIGHT)
-        slots = [r[0] for r in self.db.execute("SELECT slot FROM tickets ORDER BY id")]
+        self.running(*"abcde", uses=LIGHT)
+        self.assertEqual(self.admit(self.new("f", LIGHT)), (None, demand.OCCUPIED))
+        self.assertEqual(self.admit(self.new("new"))[0], 5)  # The last place is for new commands.
+        slots = [r[0] for r in self.db.execute(
+            "SELECT slot FROM tickets WHERE started IS NOT NULL ORDER BY id")]
         self.assertEqual(slots, list(range(6)))
-        self.assertEqual(self.admit(self.new("g", LIGHT)), (None, demand.OCCUPIED))
         self.assertEqual(self.policy.mask(5), self.policy.masks[0])
         self.assertEqual(self.policy.threads(5), 8)
 
@@ -96,16 +99,51 @@ class Packing(PackingCase):
                          (None, demand.DISK_FULL))
 
     def test_overtaken_job_eventually_gets_its_turn(self):
-        first, second = self.running("a", "b", uses=LIGHT)
-        unmeasured = self.new("big", created=queue.NOW() - 5)
-        self.assertEqual(self.admit(unmeasured), (None, demand.OCCUPIED))
-        self.running("c", "d", uses=LIGHT)
-        self.assertEqual(self.admit(self.new("e", LIGHT)),
-                         (None, "larger job that has waited its turn"))
-        for ident in (first, second, *[r[0] for r in self.db.execute(
-                "SELECT id FROM tickets WHERE owner='c'")]):
+        first, _ = self.running("a", "b", uses=(6, 0))
+        big = self.new("big", (7, 0), created=queue.NOW() - 5)
+        self.assertEqual(self.admit(big), (None, demand.CPU_FULL))
+        third, = self.running("c", uses=(1, 0))
+        self.running("d", uses=(1, 0))
+        self.assertEqual(self.admit(self.new("e", (0.1, 0))), (None, HELD))
+        for ident in (first, third):
             queue.complete(self.db, ident, 0)
-        self.assertIsNotNone(self.admit(unmeasured)[0])
+        self.assertEqual(self.admit(big)[0], 0)
+
+    def test_new_command_starts_despite_a_stream_of_light_jobs(self):
+        self.running(*"abcde", uses=LIGHT)
+        self.admit(self.new("waiting", LIGHT))
+        self.assertIsNotNone(self.admit(self.new("first run"))[0])
+
+    def test_job_waiting_for_a_disk_only_holds_back_jobs_that_need_it(self):
+        self.running("a", uses=HEAVY_DISK)
+        blocked = self.new("b", HEAVY_DISK, created=queue.NOW() - 5, bypassed=2)
+        self.assertEqual(self.admit(blocked), (None, demand.DISK_FULL))
+        self.running("light", uses=LIGHT)
+        self.running("elsewhere", uses=HEAVY_DISK, volume="D")
+        self.assertEqual(self.row(blocked)["bypassed"], 2)
+        self.assertEqual(self.admit(self.new("c", (1, 50))), (None, HELD))
+
+    def test_job_waiting_for_the_gpu_does_not_hold_back_others(self):
+        self.running("render", uses=LIGHT, gpu=True)
+        self.running("a", uses=LIGHT)
+        waiting = self.new("render2", gpu=True, created=queue.NOW() - 5, bypassed=5)
+        self.assertEqual(self.admit(waiting), (None, "GPU job to finish"))
+        self.running("b", "c", uses=LIGHT)
+
+    def test_background_task_stops_waiting_for_a_drive_that_stays_busy(self):
+        self.running("a", uses=HEAVY_DISK)
+        task = self.new("index", HEAVY_DISK, priority=3)
+        self.assertEqual(self.admit(task), (None, demand.DISK_FULL))
+        self.db.execute("UPDATE tickets SET created=created-301 WHERE id=?", (task,))
+        self.assertEqual(self.admit(task)[0], queue.BACKGROUND)
+
+    def test_waiting_job_uses_a_measurement_made_while_it_waited(self):
+        self.running("a", "b")
+        waiting = self.new("c")
+        self.assertEqual(self.admit(waiting), (None, demand.OCCUPIED))
+        self.ran("c", *LIGHT)
+        self.admit(waiting)
+        self.assertEqual((self.row(waiting)["threads"], self.row(waiting)["disk"]), LIGHT)
 
     def test_running_job_counts_for_what_it_really_uses(self):
         ident, = self.running("a", uses=LIGHT)
@@ -142,7 +180,7 @@ class Shadow(PackingCase):
         self.assertIn("1 waits could have been shorter, by about 1 min", output.getvalue())
 
     def test_shadow_does_not_promise_the_same_room_twice(self):
-        self.policy = replace(self.policy, max_jobs=3)
+        self.policy = replace(self.policy, max_jobs=4)
         self.running("a", "b", uses=LIGHT)
         waiting = [self.new(key, LIGHT) for key in "cd"]
         for ident in waiting:
@@ -152,6 +190,12 @@ class Shadow(PackingCase):
     def test_shadow_records_disk_conflicts_it_would_have_prevented(self):
         _, second = self.running("a", "b", uses=HEAVY_DISK)
         self.assertEqual(self.row(second)["pack_blocker"], demand.DISK_FULL)
+        self.db.execute("UPDATE tickets SET pack_blocker=? WHERE id=1", (queue.MEMORY_RESERVE,))
+        for ident in (1, second):
+            queue.complete(self.db, ident, 0)
+        with redirect_stdout(io.StringIO()) as output:
+            queue.status(self.db, self.policy)
+        self.assertIn("1 jobs would have waited for a disk", output.getvalue())
 
 
 class Learning(PackingCase):
@@ -175,6 +219,13 @@ class Learning(PackingCase):
             self.db.execute("""INSERT INTO history(kind,owner,wait,duration,rc,peak,cpu,reads,
                 writes,ended) VALUES('index','x',0,10,0,1,30,150,50,0)""")
         self.assertEqual(demand.expected(self.db, "index", None, None), (3, 20))
+
+    def test_quick_failure_is_not_a_measurement(self):
+        self.ran("mine", 0.1, 0)
+        self.db.execute("UPDATE history SET rc=1,duration=2")
+        self.assertEqual(self.expected("mine"), (None, None))
+        self.db.execute("UPDATE history SET duration=60")
+        self.assertEqual(self.expected("mine"), (0.1, 0))
 
     def test_one_burst_does_not_define_a_job(self):
         self.assertEqual(demand.sustained([1] * 9 + [16]), 1)

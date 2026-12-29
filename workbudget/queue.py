@@ -286,7 +286,11 @@ def fits(row, running, free, cpu, now, policy, *, quiet=False):
         return "background job to finish"
     packing = policy.packing == demand.ON
     if not background and len(foreground) >= len(policy.masks):
-        why = demand.cpu_blocker(row, foreground, cpu, now, policy) if packing else demand.OCCUPIED
+        why = demand.OCCUPIED
+        if packing:
+            # Name a conflict first, since room held for this job could not resolve it.
+            why = conflict(row, running, policy) or demand.cpu_blocker(
+                row, foreground, cpu, now, policy)
         if why:
             spare = spare_blocker(row, running, foreground, free, cpu, now, policy, quiet=quiet)
             if spare:
@@ -299,6 +303,18 @@ def fits(row, running, free, cpu, now, policy, *, quiet=False):
     reserved = sum(outstanding(r, now) for r in running)
     if free < reserve_for(row, foreground, policy) + row["mb"] + reserved:
         return MEMORY_RESERVE
+    why = conflict(row, running, policy)
+    if why or not packing:
+        return why
+    # Background tasks run at idle priority, so foreground work need not wait for their I/O.
+    # They in turn stop waiting for a drive that never becomes quiet.
+    if background and now - row["created"] >= demand.BACKGROUND_DISK_PATIENCE:
+        return ""
+    return demand.disk_blocker(row, running if background else foreground, now, policy)
+
+
+def conflict(row, running, policy):
+    """Why this job may not run beside a particular running one."""
     for r in running:
         if row["gpu"] and r["gpu"]:
             return "GPU job to finish"
@@ -306,9 +322,7 @@ def fits(row, running, free, cpu, now, policy, *, quiet=False):
             return "bulk disk I/O"
         if row["kind"] == r["kind"] and row["kind"] in policy.exclusive:
             return "exclusive workload"
-    # Background tasks run at idle priority, so foreground work need not wait for their I/O.
-    others = running if background else foreground
-    return demand.disk_blocker(row, others, now, policy) if packing else ""
+    return ""
 
 
 def spare_blocker(row, running, foreground, free, cpu, now, policy, *, quiet):
@@ -322,6 +336,18 @@ def spare_blocker(row, running, foreground, free, cpu, now, policy, *, quiet):
     ):
         return demand.OCCUPIED
     return MEMORY_RESERVE if free < policy.reserve_mib + 2048 + row["mb"] else ""
+
+
+def refresh_demand(db):
+    """Let waiting jobs use measurements made since they queued."""
+    alike = "started IS NULL AND kind=? AND command IS ? AND command_key IS ?"
+    for kind, command, key, *known in db.execute(
+        "SELECT DISTINCT kind,command,command_key,threads,disk FROM tickets WHERE started IS NULL"
+    ).fetchall():
+        latest = demand.expected(db, kind, command, key)
+        if latest != tuple(known):
+            db.execute(f"UPDATE tickets SET threads=?,disk=? WHERE {alike}",
+                       (*latest, kind, command, key))
 
 
 def can_be_overtaken(why, policy):
@@ -343,7 +369,7 @@ def shadow(db, row, why, rows, running, free, cpu, now, policy, *, quiet):
                   quiet=quiet)
     if why and not packed:
         db.execute("UPDATE tickets SET pack_at=? WHERE id=? AND pack_at IS NULL", (now, row["id"]))
-    elif packed and not why:
+    elif packed and not why and row["pack_at"] is None:
         db.execute("UPDATE tickets SET pack_blocker=? WHERE id=?", (packed, row["id"]))
 
 
@@ -407,6 +433,8 @@ def admit_one(db, candidates, cpu, policy, *, quiet=False):
                 """UPDATE tickets SET mb=? WHERE command_key=? AND started IS NULL
                    AND NOT claimed AND mb!=?""", (peak, command_key, peak),
             )
+    if policy.packing != demand.OFF:
+        refresh_demand(db)
     rows, running_keys = ticket_snapshot(db)
     running = [r for r in rows if r["started"] is not None]
     pending = [r for r in rows if r["started"] is None and r["slot"] is None]
@@ -437,7 +465,7 @@ def admit_one(db, candidates, cpu, policy, *, quiet=False):
     free = available()
     reason = ""
     overtaken = []
-    holding_room = False
+    held = []
     for r in sorted(waiting, key=lambda x: ranking(x, now)):
         if r["passed"] or r["check_key"] in running_keys:
             if r["id"] in candidates:
@@ -451,7 +479,9 @@ def admit_one(db, candidates, cpu, policy, *, quiet=False):
             continue
         if r["solo"] and running:
             return None, None, "active jobs to finish for solo execution"
-        if holding_room and r["priority"] > 1 and not r["solo"]:
+        if r["priority"] > 1 and not r["solo"] and any(
+            demand.competes(r, blocked, reason_held, now) for blocked, reason_held in held
+        ):
             if r["id"] in candidates and not reason:
                 reason = "larger job that has waited its turn"
             continue
@@ -465,8 +495,9 @@ def admit_one(db, candidates, cpu, policy, *, quiet=False):
             if r["id"] in candidates and not reason:
                 reason = why
             if can_be_overtaken(why, policy) and r["priority"] < BACKGROUND_PRIORITY:
-                overtaken.append(r["id"])
-                holding_room = holding_room or deserves_room(r, why, running, free, policy)
+                overtaken.append((r, why))
+                if deserves_room(r, why, running, free, policy):
+                    held.append((r, why))
             continue
         ident = r["id"]
         if ident not in candidates:
@@ -475,7 +506,7 @@ def admit_one(db, candidates, cpu, policy, *, quiet=False):
             i for i in itertools.count() if not any(x["slot"] == i for x in running))
         db.execute("UPDATE tickets SET started=?,slot=? WHERE id=?", (now, slot, ident))
         db.executemany("UPDATE tickets SET bypassed=coalesce(bypassed,0)+1 WHERE id=?",
-                       [(i,) for i in overtaken])
+                       [(x["id"],) for x, cause in overtaken if demand.competes(r, x, cause, now)])
         return ident, slot, ""
     return None, None, reason
 
@@ -640,8 +671,8 @@ def status(db, policy):
                coalesce(sum(mode='timeout'),0) AS timeouts,
                coalesce(sum(mode='override'),0) AS overrides,
                count(pack_saved) AS sooner, coalesce(sum(pack_saved),0)/60 AS saved,
-               count(pack_blocker) AS held
-               FROM history WHERE ended>?""", (NOW() - 86400,)
+               coalesce(sum(pack_blocker=?),0) AS held
+               FROM history WHERE ended>?""", (demand.DISK_FULL, NOW() - 86400)
         ).fetchone()
     spare = f"   spare threads {policy.threads(len(policy.masks))}" if policy.spare_mask else ""
     print(
