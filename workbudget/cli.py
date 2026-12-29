@@ -84,14 +84,13 @@ def _main():
                     pid = int(queue.stat(db, "worker"))
                     if pid and queue.birth(pid) in (-1, queue.stat(db, "born")):
                         raise ValueError("Stop the worker before removing tasks")
-                    queue.reap(db)
+                    worker.recover(db)
                     if db.execute(
                         "SELECT 1 FROM tickets WHERE priority=3 AND owner=?", (args.name,)
                     ).fetchone():
                         raise ValueError("Wait for the running task before removing it")
                     if not db.execute("DELETE FROM inbox WHERE name=?", (args.name,)).rowcount:
                         raise ValueError("No pending task with that name")
-                    db.execute("DELETE FROM attempts WHERE owner=?", (args.name,))
                     db.execute("DELETE FROM dependencies WHERE task=?", (args.name,))
                     # A resubmitted prerequisite starts counting from one again.
                     db.execute(

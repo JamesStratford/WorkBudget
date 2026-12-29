@@ -5,6 +5,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
@@ -78,6 +79,38 @@ class Budget(unittest.TestCase):
         queue.reap(self.db)
         self.assertIsNone(self.db.execute("SELECT * FROM tickets").fetchone())
 
+    def test_waiting_reservation_tracks_latest_peaks_and_requested_floor(self):
+        leader = self.new()
+        self.admit(leader)
+        waiting = self.new()
+        queue.complete(self.db, leader, 0, (7900, 0, 0, 0))
+        self.free.return_value = 10144  # 4000 MiB beyond the reserve
+        self.assertEqual(self.admit(waiting)[1], "memory reserve")
+        self.assertEqual(self.db.execute("SELECT mb FROM tickets").fetchone()[0], 7900)
+        # Five lower peaks should age out the spike, preserving the submitted estimate.
+        for _ in range(5):
+            self.db.execute("INSERT INTO history(kind,rc,peak,ended) VALUES('tests',0,32,?)",
+                            (queue.NOW() + 1,))
+        self.assertEqual(self.admit(waiting)[0], 0)
+        self.assertEqual(self.db.execute("SELECT mb FROM tickets").fetchone()[0], 1536)
+
+    def test_test_commands_share_exclusivity(self):
+        policy = replace(self.policy, exclusive=("tests",))
+        leader = self.new(runner.classify(["pytest"])[0])
+        queue.admit(self.db, leader, 0, policy)
+        for cmd in (
+            ["python", "-m", "pytest"], ["python.exe", "-m", "unittest", "discover"],
+            ["py", "-3.12", "-m", "pytest"], ["vstest.console"], ["vstest.console.exe"],
+            ["dotnet", "test"],
+        ):
+            with self.subTest(cmd=cmd):
+                kind, mb = runner.classify(cmd)
+                ident = queue.ticket(self.db, kind, "test", 2, mb, "")
+                _, reason = queue.admit(self.db, ident, 0, policy)
+                queue.complete(self.db, ident, 1)
+                self.assertEqual(reason, "exclusive workload")
+        self.assertEqual(runner.classify(["python", "-c", "test"])[0], "build")
+
     def test_safe_join(self):
         a = self.new()
         queue.register_check(self.db, "same", a)
@@ -139,6 +172,31 @@ class Budget(unittest.TestCase):
         queue.register_check(self.db, "same", late)
         queue.complete(self.db, follower, 0)
         self.assertEqual(self.admit(late), (0, ""))
+
+    def test_check_registered_during_accounting_runs_independently(self):
+        args = Namespace(
+            owner="leader", command=["dotnet", "test"], timeout=10,
+            blocking=False, kind=None, memory=32, drives="",
+        )
+        with closing(queue.connect(self.root)) as other, patch.dict(
+            os.environ, WORKBUDGET_CHECK_KEY="b" * 64
+        ):
+            # Exercise top-level admission even when the suite itself runs in a slot.
+            os.environ.pop("WORKBUDGET_ACTIVE", None)
+
+            def delayed_usage(job):
+                # The command returned before the next terminal registered.
+                with queue.tx(other):
+                    late = queue.ticket(other, "tests", "late", 2, 32, "")
+                    queue.register_check(other, runner.join_key(args.command, args.timeout), late)
+                return (0, 0, 0, 0)
+
+            with patch.object(runner, "run", return_value=0), patch.object(
+                runner, "usage", delayed_usage
+            ), patch.object(queue, "busy", return_value=0):
+                self.assertEqual(runner.foreground(self.db, self.policy, args), 0)
+        ident = self.db.execute("SELECT id FROM tickets WHERE owner='late'").fetchone()[0]
+        self.assertEqual(self.admit(ident), (0, ""))
 
     def test_status_allows_writes_during_output(self):
         self.new()

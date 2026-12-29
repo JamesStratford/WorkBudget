@@ -164,6 +164,63 @@ print(result.returncode, windows.birth(pid))
         self.assertEqual(windows.birth(pid), 0)
         self.assertEqual(self.history()[0][1], 124)
 
+    def test_timeout_stops_descendants_while_history_is_locked(self):
+        descendant = (
+            "import os,time,pathlib; root=pathlib.Path(os.environ['WORKBUDGET_HOME']); "
+            "(root/'ready').touch(); time.sleep(3); (root/'late-write').touch()"
+        )
+        command = (
+            "import subprocess,sys,time; "
+            "subprocess.Popen([sys.executable,'-c',sys.argv[1]]); time.sleep(12)"
+        )
+        with subprocess.Popen(
+            [sys.executable, "-m", "workbudget", "run", "--timeout", "2", "--memory", "32",
+             "test", sys.executable, "-c", command, descendant],
+            env=self.env,
+        ) as process:
+            deadline = time.monotonic() + 15
+            while not (self.home / "ready").exists():
+                self.assertIsNone(process.poll())
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+            with closing(sqlite3.connect(self.home / "queue.db")) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                time.sleep(3.5)
+                self.assertFalse((self.home / "late-write").exists())
+            self.assertEqual(process.wait(timeout=15), 124)
+        self.assertEqual(self.history()[0][1], 124)
+
+    def test_database_lock_does_not_override_command_exit(self):
+        code = """
+import sqlite3
+from workbudget import cli, config, queue, runner
+connect = queue.connect
+execute = runner.run
+def short_wait(root):
+    db = connect(root)
+    db.execute('PRAGMA busy_timeout=50')
+    return db
+writer = sqlite3.connect(config.home() / 'queue.db')
+def contend(*args, **kwargs):
+    rc = execute(*args, **kwargs)
+    writer.execute('BEGIN IMMEDIATE')
+    return rc
+queue.connect = short_wait
+runner.run = contend
+try:
+    raise SystemExit(cli.main())
+finally:
+    writer.close()
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", code, "run", "--memory", "32", "test",
+             sys.executable, "-c", "raise SystemExit(7)"],
+            env=self.env, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertIn("database is locked", result.stderr)
+        self.assertIn("accounting", result.stderr)
+
     def test_two_terminals_share_one_slot(self):
         code = "import time;time.sleep(.4)"
         args = [
@@ -228,6 +285,35 @@ print(result.returncode, windows.birth(pid))
         with closing(sqlite3.connect(self.home / "queue.db")) as db:
             self.assertEqual(db.execute("SELECT name FROM inbox").fetchall(), [("removed",)])
         self.assertEqual(self.cli("forget", "removed").returncode, 0)
+
+    def test_unconfigured_recovery_survives_drain_error_and_forget(self):
+        self.add_task("removed", "pass")
+        policy, tasks = config.load(self.home)
+        with closing(queue.connect(self.home)) as db, patch.object(queue, "available", return_value=4096):
+            worker.enqueue(db, tasks, "removed")
+            with queue.tx(db):
+                ident, _, _ = worker.claim(db, policy, tasks, 0)
+            db.execute("UPDATE tickets SET born=born-1 WHERE id=?", (ident,))
+            self.config.write_text(self.settings, encoding="utf8")
+            self.assertEqual(self.cli("drain").returncode, 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM tickets").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT failures FROM inbox").fetchone()[0], 1)
+            self.assertEqual(self.cli("forget", "removed").returncode, 0)
+            self.assertEqual([r[:2] for r in self.history()], [("removed", 1)])
+
+    def test_forget_records_abandoned_attempt_without_drain(self):
+        self.add_task("removed", "pass")
+        policy, tasks = config.load(self.home)
+        with closing(queue.connect(self.home)) as db, patch.object(
+            queue, "available", return_value=4096
+        ):
+            worker.enqueue(db, tasks, "removed")
+            with queue.tx(db):
+                ident, _, _ = worker.claim(db, policy, tasks, 0)
+            db.execute("UPDATE tickets SET born=born-1 WHERE id=?", (ident,))
+            self.config.write_text(self.settings, encoding="utf8")
+            self.assertEqual(self.cli("forget", "removed").returncode, 0)
+            self.assertEqual([r[:2] for r in self.history()], [("removed", 1)])
 
     def test_forget_and_resubmit_preserves_dependent_progress(self):
         self.add_task("first", "pass")

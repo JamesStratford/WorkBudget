@@ -6,7 +6,7 @@ import sys
 import time
 from contextlib import contextmanager
 
-from .windows import available, birth, busy, system
+from .windows import available, birth, busy, system, timestamp
 
 NOW = time.time
 SHARED = -1
@@ -38,9 +38,10 @@ def connect(root):
       detected REAL);
     CREATE TABLE IF NOT EXISTS tickets(
       id INTEGER PRIMARY KEY AUTOINCREMENT, pid INTEGER, born INTEGER, kind TEXT, owner TEXT,
-      priority INTEGER, mb INTEGER, drive TEXT, created REAL, started REAL, slot INTEGER);
+      priority INTEGER, mb INTEGER, drive TEXT, created REAL, started REAL, slot INTEGER,
+      requested INTEGER);
     CREATE TABLE IF NOT EXISTS checks(
-      id INTEGER PRIMARY KEY, digest TEXT, passed INTEGER DEFAULT 0);
+      id INTEGER PRIMARY KEY, digest TEXT, passed INTEGER DEFAULT 0, registered INTEGER);
     CREATE TRIGGER IF NOT EXISTS release_check AFTER DELETE ON tickets
       BEGIN DELETE FROM checks WHERE id=OLD.id; END;
     CREATE TABLE IF NOT EXISTS history(
@@ -54,6 +55,8 @@ def connect(root):
     for table, column, definition in (
         ("attempts", "detected", "REAL"),
         ("history", "estimated", "INTEGER NOT NULL DEFAULT 0"),
+        ("tickets", "requested", "INTEGER"),
+        ("checks", "registered", "INTEGER"),
     ):
         query = f"SELECT 1 FROM pragma_table_info('{table}') WHERE name=?"
         if not db.execute(query, (column,)).fetchone():
@@ -92,25 +95,33 @@ def reap(db):
             db.execute("DELETE FROM tickets WHERE id=?", (r["id"],))
 
 
+def peak_estimate(db, kind):
+    peaks = db.execute(
+        """SELECT peak FROM history WHERE kind=? AND rc=0
+           ORDER BY ended DESC,id DESC LIMIT 5""",
+        (kind,),
+    )
+    return min(8192, max((r[0] for r in peaks), default=0))
+
+
 def ticket(db, kind, owner, priority, mb, drive, pid=None, *, created=None):
     pid = pid or os.getpid()
     born = birth(pid)
     if born <= 0:
         raise ProcessLookupError(pid)
-    # Allow a workload's observed high-water mark to increase its next reservation.
-    prev = db.execute(
-        "SELECT peak FROM history WHERE kind=? AND rc=0 ORDER BY ended DESC LIMIT 5", (kind,)
-    )
-    mb = max([mb] + [min(8192, r[0]) for r in prev])
+    effective = max(mb, peak_estimate(db, kind))
     return db.execute(
-        """INSERT INTO tickets(pid,born,kind,owner,priority,mb,drive,created)
-        VALUES(?,?,?,?,?,?,?,?)""",
-        (pid, born, kind, owner[:80], priority, mb, drive, NOW() if created is None else created),
+        """INSERT INTO tickets(pid,born,kind,owner,priority,requested,mb,drive,created)
+        VALUES(?,?,?,?,?,?,?,?,?)""",
+        (
+            pid, born, kind, owner[:80], priority, mb, effective, drive,
+            NOW() if created is None else created,
+        ),
     ).lastrowid
 
 
 def register_check(db, key, ident):
-    db.execute("INSERT INTO checks(id,digest) VALUES(?,?)", (ident, key))
+    db.execute("INSERT INTO checks(id,digest,registered) VALUES(?,?,?)", (ident, key, timestamp()))
 
 
 def ticket_snapshot(db):
@@ -152,6 +163,16 @@ def admit(db, ident, cpu, policy):
 def admit_one(db, candidates, cpu, policy):
     """Claim at most one candidate in the caller's admission transaction."""
     now = NOW()
+    # Refresh every contender before ranking. A ticket from an older profile
+    # has no separate request, so retain its original reservation as the floor.
+    kinds = db.execute("SELECT DISTINCT kind FROM tickets WHERE started IS NULL").fetchall()
+    for (kind,) in kinds:
+        peak = peak_estimate(db, kind)
+        db.execute(
+            """UPDATE tickets SET requested=coalesce(requested,mb),mb=max(coalesce(requested,mb),?)
+               WHERE kind=? AND started IS NULL AND mb!=max(coalesce(requested,mb),?)""",
+            (peak, kind, peak),
+        )
     rows, running_keys = ticket_snapshot(db)
     running = [r for r in rows if r["started"] is not None]
     waiting = [r for r in rows if r["started"] is None and r["slot"] is None]
@@ -209,7 +230,9 @@ def wait(db, ident, policy):
         time.sleep(1)
 
 
-def complete(db, ident, rc, metrics=(0, 0, 0, 0)):
+def complete(db, ident, rc, metrics=(0, 0, 0, 0), *, finished=None, ended=None):
+    if finished is None:
+        finished = timestamp()
     with tx(db):
         if rc == 0:
             # Publish only to checks already registered when execution finished.
@@ -217,19 +240,21 @@ def complete(db, ident, rc, metrics=(0, 0, 0, 0)):
             db.execute(
                 """UPDATE checks SET passed=1
                    WHERE id IN (SELECT id FROM tickets WHERE started IS NULL)
+                   AND registered < ?
                    AND digest=(
                      SELECT digest FROM checks JOIN tickets USING(id)
                      WHERE id=? AND started IS NOT NULL)""",
-                (ident,),
+                (finished, ident),
             )
-        record_completion(db, ident, rc, metrics)
+        record_completion(db, ident, rc, metrics, ended=ended)
 
 
-def record_completion(db, ident, rc, metrics, *, named=False, recovered=False):
+def record_completion(db, ident, rc, metrics, *, named=False, recovered=False, ended=None):
     """Record history and release the ticket inside the caller's transaction."""
     # A concurrent launcher may already have reaped a crashed task's ticket.
     source = "attempts" if named else "tickets"
-    ended = NOW()
+    if ended is None:
+        ended = NOW()
     if named:
         attempt = db.execute("SELECT detected FROM attempts WHERE id=?", (ident,)).fetchone()
         if not attempt:
