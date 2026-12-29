@@ -102,8 +102,8 @@ class Memory(QueueCase):
             job.on_sample = samples.append
             command = [sys.executable, "-c", code]
             self.assertEqual(windows.execute(job, command, dict(os.environ), None, 30), 0)
-        self.assertGreater(max(samples), 150)
-        self.assertLess(max(samples), 400)
+        self.assertGreater(max(s.resident for s in samples), 150)
+        self.assertLess(max(s.resident for s in samples), 400)
 
     def test_usage_report_never_waits_for_a_locked_database(self):
         ident = self.new()

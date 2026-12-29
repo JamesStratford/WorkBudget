@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
-from . import queue, results
+from . import demand, queue, results
 from .queue import put, stat, ticket, tx
 from .windows import birth, cancel, cancellation
 
@@ -179,6 +179,7 @@ def claim(db, policy, tasks, cpu):
             ident = ticket(
                 db, task.kind, name, 3, task.memory_mib, task.drives, created=since,
                 solo=task.solo, queue_timeout=policy.queue_timeout,
+                volume=demand.volume_of(task.cwd),
             )
         candidates[ident] = row
 

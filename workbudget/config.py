@@ -6,6 +6,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import demand
 from .queue import BACKGROUND, OVERRIDE
 from .windows import affinity, command_line, partitions, physical_mib, shared_pool
 
@@ -21,14 +22,21 @@ class Policy:
     max_bypass: int = 2
     background_mask: int = 0
     workers: int = 0  # Threads a job is told to use when slots share processors.
+    packing: str = demand.OFF
+    max_jobs: int = 6  # Foreground jobs that packing may run together.
+    disk_mib_s: int = 400  # Combined rate at which jobs may share one drive.
+
+    @property
+    def cpu_budget(self):
+        return self.masks[0].bit_count()
 
     def mask(self, slot):
         if slot == BACKGROUND:
             return self.background_mask or self.masks[-1]
         if slot == OVERRIDE:
             return self.spare_mask or self.masks[-1]
-        if slot == len(self.masks) and self.spare_mask:
-            return self.spare_mask
+        if slot >= len(self.masks):
+            return self.spare_mask or self.masks[0]
         return self.masks[slot]
 
     def threads(self, slot):
@@ -95,12 +103,18 @@ def load(root):
     table(raw, "limits tasks")
     limits = raw.get("limits", {})
     table(limits, "slots threads spare_threads reserve_mib exclusive queue_timeout patience "
-          "max_bypass cpu desktop_threads")
+          "max_bypass cpu desktop_threads packing max_jobs disk_mib_s")
     allowed = affinity()
     slots = number(limits.get("slots", 2), "slots", 1, 64)
     sharing = limits.get("cpu", "shared")
     if sharing not in ("shared", "pinned"):
         raise ValueError('cpu must be "shared" or "pinned"')
+    # Packing needs shared processors, because a pinned slot cannot lend its idle ones.
+    packing = limits.get("packing", demand.SHADOW if sharing == "shared" else demand.OFF)
+    if packing not in (demand.OFF, demand.SHADOW, demand.ON):
+        raise ValueError('packing must be "off", "shadow" or "on"')
+    if packing != demand.OFF and sharing == "pinned":
+        raise ValueError('packing needs cpu = "shared"')
     workers = 0
     if sharing == "shared":
         desktop = number(limits.get("desktop_threads", 2), "desktop_threads", 0, 64)
@@ -123,6 +137,9 @@ def load(root):
         max_bypass=number(limits.get("max_bypass", Policy.max_bypass), "max_bypass", 0),
         background_mask=allowed,  # Idle priority already yields to everything else.
         workers=workers,
+        packing=packing,
+        max_jobs=number(limits.get("max_jobs", max(Policy.max_jobs, slots)), "max_jobs", slots, 64),
+        disk_mib_s=number(limits.get("disk_mib_s", Policy.disk_mib_s), "disk_mib_s"),
     )
     tasks = {}
     entries = raw.get("tasks", {})

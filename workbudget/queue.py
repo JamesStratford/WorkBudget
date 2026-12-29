@@ -1,12 +1,14 @@
 """Short, serialised admission transactions shared by independent launchers."""
 
+import itertools
 import os
 import sqlite3
 import sys
 import time
 from contextlib import contextmanager
+from dataclasses import replace
 
-from . import results
+from . import demand, results
 from .windows import available, birth, busy, physical_mib, system, timestamp
 
 NOW = time.time
@@ -38,6 +40,20 @@ ADDED_COLUMNS = (
     ("tickets", "bypassed", "INTEGER"),
     ("tickets", "claimed", "INTEGER"),  # The caller chose the estimate with --memory.
     ("tickets", "gpu", "INTEGER"),
+    ("tickets", "volume", "TEXT"),  # Drive letter of the working folder.
+    ("tickets", "threads", "REAL"),  # Expected use, learned from earlier runs.
+    ("tickets", "disk", "REAL"),
+    ("tickets", "busy_threads", "REAL"),  # Sustained use measured during this run.
+    ("tickets", "busy_disk", "REAL"),
+    ("tickets", "drive_busy", "INTEGER"),
+    ("tickets", "pack_at", "REAL"),  # When packing would have started this job.
+    ("tickets", "pack_blocker", "TEXT"),  # Why packing would have held a job that started.
+    ("history", "volume", "TEXT"),
+    ("history", "threads", "REAL"),
+    ("history", "disk", "REAL"),
+    ("history", "drive_busy", "INTEGER"),
+    ("history", "pack_saved", "REAL"),
+    ("history", "pack_blocker", "TEXT"),
     ("checks", "registered", "INTEGER"),
 )
 
@@ -214,7 +230,7 @@ def similar_memory(db, command):
 
 def ticket(db, kind, owner, priority, mb, drive, pid=None, *, created=None,
            solo=False, queue_timeout=None, command=None, command_key=None, gpu=False,
-           claimed=False, bypassed=0):
+           claimed=False, bypassed=0, volume=""):
     pid = pid or os.getpid()
     born = birth(pid)
     if born <= 0:
@@ -225,15 +241,16 @@ def ticket(db, kind, owner, priority, mb, drive, pid=None, *, created=None,
         effective = measured_memory(db, command_key) or mb
     else:
         effective = max(mb, peak_estimate(db, kind))
+    threads, disk = demand.expected(db, kind, command, command_key)
     return db.execute(
         """INSERT INTO tickets(pid,born,kind,owner,priority,requested,mb,drive,created,
                                solo,queue_timeout,command,command_key,gpu,
-                               claimed,bypassed)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                               claimed,bypassed,volume,threads,disk)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             pid, born, kind, owner[:80], priority, mb, effective, drive,
             NOW() if created is None else created, solo, queue_timeout, command, command_key, gpu,
-            claimed, bypassed,
+            claimed, bypassed, volume, threads, disk,
         ),
     ).lastrowid
 
@@ -267,18 +284,13 @@ def fits(row, running, free, cpu, now, policy, *, quiet=False):
     foreground = [r for r in running if r["slot"] != BACKGROUND]
     if background and any(r["priority"] >= BACKGROUND_PRIORITY for r in running):
         return "background job to finish"
+    packing = policy.packing == demand.ON
     if not background and len(foreground) >= len(policy.masks):
-        # Only expand under sustained headroom. Keep the extra reservation
-        # separate from the usual startup and memory pressure thresholds.
-        if (
-            not policy.spare_mask or len(foreground) > len(policy.masks)
-            or row["kind"] not in ("build", "tests")
-            or row["drive"] or row["mb"] > 2048
-            or not quiet or cpu >= 50 or any(now - r["started"] < 30 for r in running)
-        ):
-            return "all slots occupied"
-        if free < policy.reserve_mib + 2048 + row["mb"]:
-            return MEMORY_RESERVE
+        why = demand.cpu_blocker(row, foreground, cpu, now, policy) if packing else demand.OCCUPIED
+        if why:
+            spare = spare_blocker(row, running, foreground, free, cpu, now, policy, quiet=quiet)
+            if spare:
+                return why if packing else spare
     if cpu >= 92 or (background and cpu >= 80):
         return "CPU pressure"
     if row["solo"]:
@@ -294,7 +306,45 @@ def fits(row, running, free, cpu, now, policy, *, quiet=False):
             return "bulk disk I/O"
         if row["kind"] == r["kind"] and row["kind"] in policy.exclusive:
             return "exclusive workload"
-    return ""
+    # Background tasks run at idle priority, so foreground work need not wait for their I/O.
+    others = running if background else foreground
+    return demand.disk_blocker(row, others, now, policy) if packing else ""
+
+
+def spare_blocker(row, running, foreground, free, cpu, now, policy, *, quiet):
+    """Only expand under sustained headroom. Keep the extra reservation separate from the
+    usual startup and memory pressure thresholds."""
+    if (
+        not policy.spare_mask or len(foreground) > len(policy.masks)
+        or row["kind"] not in ("build", "tests")
+        or row["drive"] or row["mb"] > 2048
+        or not quiet or cpu >= 50 or any(now - r["started"] < 30 for r in running)
+    ):
+        return demand.OCCUPIED
+    return MEMORY_RESERVE if free < policy.reserve_mib + 2048 + row["mb"] else ""
+
+
+def can_be_overtaken(why, policy):
+    """Whether smaller jobs can keep taking the room this blocked job needs."""
+    return why == MEMORY_RESERVE or (
+        policy.packing == demand.ON
+        and why in (demand.OCCUPIED, demand.CPU_FULL, demand.DISK_FULL))
+
+
+def shadow(db, row, why, rows, running, free, cpu, now, policy, *, quiet):
+    """Note what packing would have decided, without acting on it."""
+    # Jobs that packing would already have started would be using room too.
+    imagined = [
+        {**dict(r), "started": r["pack_at"], "used": 0,
+         "slot": BACKGROUND if r["priority"] >= BACKGROUND_PRIORITY else 0}
+        for r in rows if r["started"] is None and r["pack_at"] and r["id"] != row["id"]
+    ]
+    packed = fits(row, [*running, *imagined], free, cpu, now, replace(policy, packing=demand.ON),
+                  quiet=quiet)
+    if why and not packed:
+        db.execute("UPDATE tickets SET pack_at=? WHERE id=? AND pack_at IS NULL", (now, row["id"]))
+    elif packed and not why:
+        db.execute("UPDATE tickets SET pack_blocker=? WHERE id=?", (packed, row["id"]))
 
 
 def reserve_for(row, foreground, policy):
@@ -303,10 +353,12 @@ def reserve_for(row, foreground, policy):
     return policy.reserve_mib // 2 if alone else policy.reserve_mib
 
 
-def deserves_room(row, running, free, policy):
+def deserves_room(row, why, running, free, policy):
     """Whether to stop smaller jobs overtaking this one, because finishing jobs will free enough."""
     if (row["bypassed"] or 0) < policy.max_bypass or not running:
         return False
+    if why != MEMORY_RESERVE:
+        return True
     freed = sum(r["used"] or 0 for r in running)
     return free + freed >= reserve_for(row, [], policy) + row["mb"]
 
@@ -405,20 +457,22 @@ def admit_one(db, candidates, cpu, policy, *, quiet=False):
             continue
         # Only the polling launcher can attest to its sustained load sample.
         # Older clients can still claim ordinary slots during a rolling upgrade.
-        why = fits(r, running, free, cpu, now, policy, quiet=quiet and r["id"] in candidates)
+        steady = quiet and r["id"] in candidates
+        why = fits(r, running, free, cpu, now, policy, quiet=steady)
+        if policy.packing == demand.SHADOW and r["id"] in candidates:
+            shadow(db, r, why, rows, running, free, cpu, now, policy, quiet=steady)
         if why:
             if r["id"] in candidates and not reason:
                 reason = why
-            if why == MEMORY_RESERVE and r["priority"] < BACKGROUND_PRIORITY:
+            if can_be_overtaken(why, policy) and r["priority"] < BACKGROUND_PRIORITY:
                 overtaken.append(r["id"])
-                holding_room = holding_room or deserves_room(r, running, free, policy)
+                holding_room = holding_room or deserves_room(r, why, running, free, policy)
             continue
         ident = r["id"]
         if ident not in candidates:
             return None, None, reason or "earlier eligible job"
-        slots = len(policy.masks) + bool(policy.spare_mask)
         slot = BACKGROUND if r["priority"] >= BACKGROUND_PRIORITY else next(
-            i for i in range(slots) if not any(x["slot"] == i for x in running))
+            i for i in itertools.count() if not any(x["slot"] == i for x in running))
         db.execute("UPDATE tickets SET started=?,slot=? WHERE id=?", (now, slot, ident))
         db.executemany("UPDATE tickets SET bypassed=coalesce(bypassed,0)+1 WHERE id=?",
                        [(i,) for i in overtaken])
@@ -493,11 +547,14 @@ def record_completion(db, ident, rc, metrics, *, named=False, recovered=False, e
             recovered = True
     recorded = db.execute(
         f"""INSERT INTO history(kind,owner,wait,duration,rc,peak,cpu,reads,writes,ended,estimated,
-                               command,command_key,resident,blocker,mode)
+                               command,command_key,resident,blocker,mode,
+                               volume,threads,disk,drive_busy,pack_saved,pack_blocker)
            SELECT s.kind,s.owner,s.started-s.created,?-s.started,?,?,?,?,?,?,?,
                   t.command,t.command_key,t.resident,t.blocker,
                   CASE WHEN t.slot=? THEN 'override' WHEN t.solo THEN 'solo'
-                       WHEN t.slot=? THEN 'background' ELSE 'queued' END
+                       WHEN t.slot=? THEN 'background' ELSE 'queued' END,
+                  t.volume,t.busy_threads,t.busy_disk,t.drive_busy,s.started-t.pack_at,
+                  t.pack_blocker
            FROM {source} s LEFT JOIN tickets t ON t.id=s.id
            WHERE s.id=? AND s.started IS NOT NULL""",
         (ended, rc, *metrics, ended, recovered, OVERRIDE, BACKGROUND, ident),
@@ -519,10 +576,11 @@ def record_unstarted(db, ident, rc, mode):
     with tx(db):
         db.execute(
             """INSERT INTO history(kind,owner,wait,duration,rc,peak,cpu,reads,writes,ended,
-                                   command,command_key,blocker,mode)
-               SELECT kind,owner,?-created,0,?,0,0,0,0,?,command,command_key,blocker,? FROM tickets
+                                   command,command_key,blocker,mode,volume,pack_saved)
+               SELECT kind,owner,?-created,0,?,0,0,0,0,?,command,command_key,blocker,?,volume,
+                      ?-pack_at FROM tickets
                WHERE id=? AND started IS NULL""",
-            (now, rc, now, mode, ident),
+            (now, rc, now, mode, now, ident),
         )
         db.execute("DELETE FROM tickets WHERE id=?", (ident,))
         trim_history(db)
@@ -550,15 +608,16 @@ def resume_place(db, command_key, owner):
     return tuple(row) if row else (NOW(), 0)
 
 
-def report_usage(db, ident, used):
-    """Publish a running job's memory. A lost sample must never delay or stop the job."""
+def report_usage(db, ident, used, threads=None, disk=None, drive_busy=None):
+    """Publish what a running job uses. A lost sample must never delay or stop the job."""
     try:
         timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
         db.execute("PRAGMA busy_timeout=0")
         try:
             db.execute(
-                "UPDATE tickets SET used=?,resident=max(coalesce(resident,0),?) WHERE id=?",
-                (used, used, ident),
+                """UPDATE tickets SET used=?,resident=max(coalesce(resident,0),?),busy_threads=?,
+                   busy_disk=?,drive_busy=? WHERE id=?""",
+                (used, used, threads, disk, drive_busy, ident),
             )
         finally:
             db.execute(f"PRAGMA busy_timeout={timeout}")
@@ -579,13 +638,16 @@ def status(db, policy):
             """SELECT count(*) AS jobs, coalesce(sum(wait),0)/60 AS waited,
                coalesce(sum(mode='deferred'),0) AS deferred,
                coalesce(sum(mode='timeout'),0) AS timeouts,
-               coalesce(sum(mode='override'),0) AS overrides
+               coalesce(sum(mode='override'),0) AS overrides,
+               count(pack_saved) AS sooner, coalesce(sum(pack_saved),0)/60 AS saved,
+               count(pack_blocker) AS held
                FROM history WHERE ended>?""", (NOW() - 86400,)
         ).fetchone()
     spare = f"   spare threads {policy.threads(len(policy.masks))}" if policy.spare_mask else ""
     print(
         f"CPU {busy(prev)}%   available {available()} MiB   reserve {policy.reserve_mib} MiB   "
-        f"slots {len(policy.masks)}   threads/slot {policy.threads(0)}{spare}   merged {merged}"
+        f"slots {len(policy.masks)}   threads/slot {policy.threads(0)}{spare}   merged {merged}   "
+        f"packing {policy.packing}"
     )
     for r in tickets:
         if birth(r["pid"]) not in (-1, r["born"]):
@@ -607,6 +669,8 @@ def status(db, policy):
         else:
             elapsed = f"run {int(NOW() - r['started'])}s wait {int(r['started'] - r['created'])}s"
         used = f" using {r['used']} of {r['mb']} MiB" if r["used"] is not None else ""
+        if r["busy_threads"] is not None:
+            used += f", {r['busy_threads']:.1f} threads, {r['busy_disk']:.0f} MiB/s"
         command = f" ({r['command']})" if r["command"] else ""
         print(label, r["owner"], r["kind"] + command, r["pid"], elapsed + used)
     for r in inbox:
@@ -616,6 +680,9 @@ def status(db, policy):
         )
     print(f"Last 24h: {day['jobs']} jobs, {day['waited']:.0f} min waiting, "
           f"{day['deferred']} deferred, {day['timeouts']} timed out, {day['overrides']} overrides")
+    if policy.packing == demand.SHADOW:
+        print(f"Packing trial: {day['sooner']} waits could have been shorter, by about "
+              f"{day['saved']:.0f} min in all. {day['held']} jobs would have waited for a disk.")
     print("Recent work          wait/s run/s exit peak/MiB cpu/s read/MiB write/MiB")
     for r in history:
         duration = ("~" if r["estimated"] else "") + f"{r['duration']:.0f}"
