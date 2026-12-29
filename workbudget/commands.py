@@ -7,6 +7,12 @@ from pathlib import Path
 
 DIRECTORY = re.compile(r"""[A-Za-z]:[\\/](?:[^\\/:*?"<>|;=\r\n]*[\\/])*""")
 INLINE_SCRIPT = ("-c", "/c", "-command", "-encodedcommand", "-e", "--eval")
+SCRIPT_RUNNERS = ("npm", "pnpm", "yarn", "bun")
+SUBCOMMAND_TOOLS = (*SCRIPT_RUNNERS, "dotnet", "cargo", "go", "deno", "mvn", "gradle", "gradlew",
+                    "make", "uv", "git")
+TARGET_VERBS = ("build", "test", "publish", "pack", "check", "bench")
+PLAIN_WORD = re.compile(r"[\w.-]+")
+FILE_NAME = re.compile(r"[\w. -]+\.[A-Za-z][A-Za-z0-9]{0,8}")
 LABEL_LENGTH = 80
 
 
@@ -15,21 +21,33 @@ def tool_name(executable):
 
 
 def label(cmd):
-    """Name a command for status and history. Option values can hold secrets, so omit them."""
-    words = [tool_name(cmd[0])]
-    for arg in cmd[1:]:
-        if arg.casefold() in INLINE_SCRIPT:
-            words.append(arg)
-            break
-        if arg == "-m" and len(words) == 1:
-            continue  # python -m pytest
-        if arg.startswith(("-", "/")):
-            # The next word may be this option's value.
-            break
-        words.append(Path(arg).name or arg)
-        if len(words) == 3:
-            break
+    """Name a command for status and history. Any argument can be a secret, so keep only
+    words whose role is known: a subcommand, a module, a script or a build target."""
+    tool, args = tool_name(cmd[0]), cmd[1:]
+    first = args[0] if args else ""
+    if first.casefold() in INLINE_SCRIPT:
+        words = [tool, first]
+    elif first == "-m" and len(args) > 1 and PLAIN_WORD.fullmatch(args[1]):
+        words = [tool, args[1]]
+    elif tool in SUBCOMMAND_TOOLS and PLAIN_WORD.fullmatch(first) and first[0] != "-":
+        words = [tool, first, *target(tool, first, args[1:2])]
+    else:
+        words = [tool, *file_name(first)]
     return " ".join(words)[:LABEL_LENGTH]
+
+
+def target(tool, verb, following):
+    for word in following:
+        if tool in SCRIPT_RUNNERS and verb in ("run", "run-script"):
+            return [word] if re.fullmatch(r"[\w:-]+", word) else []
+        if verb in TARGET_VERBS:
+            return file_name(word)
+    return []
+
+
+def file_name(arg):
+    name = Path(arg).name
+    return [name] if arg[:1] != "-" and "://" not in arg and FILE_NAME.fullmatch(name) else []
 
 
 def project(cwd):

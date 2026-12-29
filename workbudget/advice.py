@@ -69,15 +69,18 @@ class Situation:
         self.ahead = sum(
             r["started"] is None and queue.ranking(r, now) < place for r in rows
         )
-        self.measured = bool(self.row["command_key"]) and queue.measured_memory(db, self.row["command_key"])
-        self.start = forecast(self.row, self.running, self.free, now, policy)
+        self.measured = bool(queue.measured_memory(db, self.row["command_key"]))
+        # Zero means something the forecast cannot time is in the way, such as CPU load,
+        # jobs ahead or room held for a larger one.
+        self.start = forecast(self.row, self.running, self.free, now, policy) or UNKNOWN
 
     def explain(self, blocker):
         row = self.row
         foreground = [r for _, r in self.running if r["priority"] < queue.BACKGROUND_PRIORITY]
         reserve = queue.reserve_for(row, foreground, self.policy)
         held = sum(queue.outstanding(r, self.now) for _, r in self.running)
-        source = "measured on earlier runs" if self.measured == row["mb"] else "estimated"
+        source = "as requested" if row["claimed"] else (
+            "measured on earlier runs" if self.measured else "estimated")
         lines = [
             f"Blocked by: {blocker}.",
             f"Memory: needs {row['mb']} MiB ({source}) and leaves {reserve} MiB for Windows. "
@@ -98,7 +101,7 @@ class Situation:
         if self.start == NEVER:
             return "not by waiting. Programs outside the queue are using the memory it needs."
         if self.start is UNKNOWN:
-            return "unknown, because a running job has no history yet."
+            return "not known yet."
         return f"in about {duration(self.start)}" + (", or later." if self.ahead else ".")
 
     def options(self, blocker, place_kept):
@@ -107,15 +110,17 @@ class Situation:
             again = "in a few minutes" if self.start is UNKNOWN else f"in {duration(self.start)}"
             kept = f" Your place is kept for {duration(place_kept)}." if place_kept else ""
             choices.append(
-                f"Do lighter work (reading, editing, git) and run the same command again {again}.{kept}"
+                "Do lighter work (reading, editing, git) and run the same command again "
+                f"{again}.{kept}"
             )
             choices.append(
                 "If nothing else is left to do, run it as a background task with --wait."
             )
         choices.append("Run something smaller now, such as one project or one test class.")
-        if not self.measured and queue.MEMORY_RESERVE in str(blocker):
+        if queue.MEMORY_RESERVE in str(blocker) and not self.row["claimed"]:
+            doubt = "may come from an unusual run" if self.measured else "is a guess"
             choices.append(
-                "The memory figure is a guess. If you know the real peak, pass --memory MIB."
+                f"The memory figure {doubt}. If you know the real peak, pass --memory MIB."
             )
         if self.start == NEVER:
             choices.append("Use --solo to run alone. Windows may page, which slows the PC.")

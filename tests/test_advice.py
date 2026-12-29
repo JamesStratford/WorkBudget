@@ -2,6 +2,7 @@
 
 import io
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -58,9 +59,21 @@ class Memory(QueueCase):
         self.assertEqual(self.admit(small)[0], 0)
         self.assertEqual(self.reserved(small), 1000)
 
-    def test_measurement_beats_a_low_claim_and_includes_failed_runs(self):
-        self.ran("suite", 5000, rc=1)
-        self.assertEqual(self.reserved(self.new(key="suite", mb=10)), 5000)
+    def test_measurement_replaces_guesses_but_not_an_explicit_claim(self):
+        self.ran("suite", 400, rc=1)
+        guessed = self.new(key="suite", mb=7000)
+        claimed = self.new(key="suite", mb=900, claimed=True)
+        self.assertEqual((self.reserved(guessed), self.reserved(claimed)), (400, 900))
+        self.admit(guessed)
+        self.assertEqual(self.reserved(claimed), 900)
+
+    def test_one_runaway_measurement_cannot_lock_a_command_out(self):
+        self.ran("suite", 40000)
+        guessed = self.new(key="suite")
+        self.assertEqual(self.admit(guessed)[1], queue.MEMORY_RESERVE)  # Deferred, not rejected.
+        self.assertIn("--memory", " ".join(
+            advice.Situation(self.db, guessed, self.policy).options(queue.MEMORY_RESERVE, 0)))
+        self.assertEqual(self.admit(self.new(key="suite", claimed=True))[0], 0)
 
     def test_waiting_job_uses_a_measurement_made_while_it_waited(self):
         ident = self.new(key="suite")
@@ -98,6 +111,9 @@ class Memory(QueueCase):
             began = time.monotonic()
             queue.report_usage(self.db, ident, 5)
             self.assertLess(time.monotonic() - began, 1)
+        self.db.execute("PRAGMA query_only=1")
+        queue.report_usage(self.db, ident, 9999)  # Any database error must spare the job.
+        self.db.execute("PRAGMA query_only=0")
         queue.report_usage(self.db, ident, 700)
         queue.report_usage(self.db, ident, 300)
         row = self.db.execute("SELECT used,resident FROM tickets").fetchone()
@@ -129,6 +145,18 @@ class FairTurns(QueueCase):
         _, large = self.overtake(2)
         self.db.execute("UPDATE tickets SET requested=20000,mb=20000 WHERE id=?", (large,))
         self.assertEqual(self.admit(self.new("late"))[0], 1)
+
+    def test_background_task_of_an_older_dispatcher_occupies_its_slot(self):
+        old = queue.ticket(self.db, "index", "old", 3, 100, "")
+        self.db.execute("UPDATE tickets SET started=?,slot=0 WHERE id=?", (queue.NOW(), old))
+        self.assertEqual(self.admit(self.new("first"))[0], 1)
+        self.assertEqual(self.admit(self.new("second"))[1], "all slots occupied")
+
+    def test_kept_place_preserves_the_oldest_claim_and_its_bypasses(self):
+        now = queue.NOW()
+        queue.keep_place(self.db, "k", "agent", now - 1000, 600, 2)
+        queue.keep_place(self.db, "k", "agent", now - 5, 600)
+        self.assertEqual(queue.resume_place(self.db, "k", "agent"), (now - 1000, 2))
 
     def test_gpu_jobs_take_turns_without_blocking_others(self):
         first, second = self.new("first", gpu=True), self.new("second", gpu=True)
@@ -192,7 +220,15 @@ class Forecast(QueueCase):
         self.assertEqual(self.admit(ident)[0], 0)  # Past the plain 900 s limit it could expire.
         self.assertAlmostEqual(row["queue_timeout"], 1700, delta=2)
         queue.keep_place(self.db, key, "agent", queue.NOW() - 800, -1)
-        self.assertAlmostEqual(queue.resume_place(self.db, key, "agent"), queue.NOW(), delta=2)
+        created, bypassed = queue.resume_place(self.db, key, "agent")
+        self.assertAlmostEqual(created, queue.NOW(), delta=2)
+        self.assertEqual(bypassed, 0)
+
+    def test_blocker_that_cannot_be_timed_never_suggests_an_instant_retry(self):
+        waiting = self.new("next")
+        situation = self.situation(waiting)
+        self.assertIs(situation.start, advice.UNKNOWN)
+        self.assertIn("in a few minutes", situation.options("CPU pressure", 600)[0])
 
 
 class Reporting(QueueCase):
@@ -267,6 +303,27 @@ class Reporting(QueueCase):
         self.assertIn("all slots occupied", text)
         self.assertEqual(before, list(self.db.iterdump()))
 
+    def test_check_releases_the_database_before_printing(self):
+        self.block()
+
+        def slow_terminal(lines):
+            with closing(queue.connect(self.root)) as other:
+                other.execute("PRAGMA busy_timeout=0")
+                queue.put(other, "written", 1)
+
+        with patch.object(runner, "report", slow_terminal):
+            self.assertEqual(self.run_job(action=runner.check)[0], runner.DEFERRED_EXIT)
+
+    def test_bookkeeping_failure_keeps_the_deferral_answer(self):
+        self.block()
+        locked = patch.object(runner, "keep_place", side_effect=sqlite3.OperationalError("locked"))
+        with locked:
+            rc, text = self.run_job()
+        self.assertEqual(rc, runner.DEFERRED_EXIT)
+        self.assertIn("place may be lost", text)
+        self.assertEqual(self.db.execute(
+            "SELECT count(*) FROM tickets WHERE started IS NULL").fetchone()[0], 0)
+
     def test_completed_job_records_command_and_memory(self):
         self.policy = replace(self.policy, masks=[windows.affinity()])
         rc, _ = self.run_job(command=[sys.executable, "-c", "import time; time.sleep(1)", "token"])
@@ -278,12 +335,19 @@ class Reporting(QueueCase):
 
 
 class Identity(unittest.TestCase):
-    def test_label_omits_option_values(self):
+    def test_label_keeps_only_words_with_a_known_role(self):
         for command, expected in (
-            (["C:/x/python.exe", "-m", "pytest", "tests"], "python pytest tests"),
+            (["C:/x/python.exe", "-m", "pytest", "tests"], "python pytest"),
             (["dotnet", "test", "D:/a/Sim.csproj", "--filter", "X"], "dotnet test Sim.csproj"),
             (["tool", "--token", "secret"], "tool"),
             (["bash", "-c", "echo secret"], "bash -c"),
+            (["npm", "run", "build:web", "secret"], "npm run build:web"),
+            (["python", "D:/a/deploy.py", "secret"], "python deploy.py"),
+            (["cargo", "login", "secret"], "cargo login"),
+            (["cross-env", "TOKEN=secret", "npm"], "cross-env"),
+            (["setx", "KEY", "secret"], "setx"),
+            (["curl", "https://x.example/a.json?token=secret"], "curl"),
+            (["make"], "make"),
         ):
             self.assertEqual(commands.label(command), expected)
 

@@ -36,6 +36,7 @@ ADDED_COLUMNS = (
     ("tickets", "resident", "INTEGER"),
     ("tickets", "blocker", "TEXT"),
     ("tickets", "bypassed", "INTEGER"),
+    ("tickets", "claimed", "INTEGER"),  # The caller chose the estimate with --memory.
     ("tickets", "gpu", "INTEGER"),
     ("checks", "registered", "INTEGER"),
 )
@@ -132,10 +133,12 @@ def upgrade(db):
                 if not db.execute(query, (column,)).fetchone():
                     db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
     db.executescript("""
-    CREATE INDEX IF NOT EXISTS command_runs ON history(command_key,id DESC) WHERE command_key IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS command_runs ON history(command_key,id DESC)
+      WHERE command_key IS NOT NULL;
     CREATE INDEX IF NOT EXISTS labelled_runs ON history(command,id DESC) WHERE command IS NOT NULL;
     CREATE TABLE IF NOT EXISTS deferrals(
-      command_key TEXT, owner TEXT, created REAL, expires REAL, PRIMARY KEY(command_key, owner));
+      command_key TEXT, owner TEXT, created REAL, expires REAL, bypassed INTEGER,
+      PRIMARY KEY(command_key, owner));
     """)
 
 
@@ -210,20 +213,27 @@ def similar_memory(db, command):
 
 
 def ticket(db, kind, owner, priority, mb, drive, pid=None, *, created=None,
-           solo=False, queue_timeout=None, command=None, command_key=None, gpu=False):
+           solo=False, queue_timeout=None, command=None, command_key=None, gpu=False,
+           claimed=False, bypassed=0):
     pid = pid or os.getpid()
     born = birth(pid)
     if born <= 0:
         raise ProcessLookupError(pid)
-    learned = measured_memory(db, command_key) if command_key else peak_estimate(db, kind)
-    effective = max(mb, learned)
+    if claimed:
+        effective = mb
+    elif command_key:
+        effective = measured_memory(db, command_key) or mb
+    else:
+        effective = max(mb, peak_estimate(db, kind))
     return db.execute(
         """INSERT INTO tickets(pid,born,kind,owner,priority,requested,mb,drive,created,
-                               solo,queue_timeout,command,command_key,gpu)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                               solo,queue_timeout,command,command_key,gpu,
+                               claimed,bypassed)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             pid, born, kind, owner[:80], priority, mb, effective, drive,
             NOW() if created is None else created, solo, queue_timeout, command, command_key, gpu,
+            claimed, bypassed,
         ),
     ).lastrowid
 
@@ -253,8 +263,9 @@ def fits(row, running, free, cpu, now, policy, *, quiet=False):
     if any(r["solo"] for r in running):
         return "solo job to finish"
     background = row["priority"] >= BACKGROUND_PRIORITY
-    foreground = [r for r in running if r["priority"] < BACKGROUND_PRIORITY]
-    if background and len(foreground) < len(running):
+    # Older dispatchers run background tasks in the foreground slots.
+    foreground = [r for r in running if r["slot"] != BACKGROUND]
+    if background and any(r["priority"] >= BACKGROUND_PRIORITY for r in running):
         return "background job to finish"
     if not background and len(foreground) >= len(policy.masks):
         # Only expand under sustained headroom. Keep the extra reservation
@@ -336,14 +347,14 @@ def admit_one(db, candidates, cpu, policy, *, quiet=False):
         )
     keys = db.execute(
         """SELECT DISTINCT command_key FROM tickets
-           WHERE started IS NULL AND command_key IS NOT NULL""")
+           WHERE started IS NULL AND command_key IS NOT NULL AND NOT claimed""")
     for (command_key,) in keys.fetchall():
         peak = measured_memory(db, command_key)
-        db.execute(
-            """UPDATE tickets SET mb=max(requested,?)
-               WHERE command_key=? AND started IS NULL AND mb!=max(requested,?)""",
-            (peak, command_key, peak),
-        )
+        if peak:
+            db.execute(
+                """UPDATE tickets SET mb=? WHERE command_key=? AND started IS NULL
+                   AND NOT claimed AND mb!=?""", (peak, command_key, peak),
+            )
     rows, running_keys = ticket_snapshot(db)
     running = [r for r in rows if r["started"] is not None]
     pending = [r for r in rows if r["started"] is None and r["slot"] is None]
@@ -367,7 +378,9 @@ def admit_one(db, candidates, cpu, policy, *, quiet=False):
         if r["id"] in candidates and r["passed"]:
             return r["id"], SHARED, ""
         if not r["solo"] and r["id"] in candidates:
-            check_memory(r["mb"], policy, background=r["priority"] == 3, ident=r["id"])
+            # A measurement can be a one-off. Defer such a job with advice, but never reject it.
+            estimate = r["requested"] if r["command_key"] else r["mb"]
+            check_memory(estimate, policy, background=r["priority"] == 3, ident=r["id"])
         waiting.append(r)
     free = available()
     reason = ""
@@ -515,38 +528,42 @@ def record_unstarted(db, ident, rc, mode):
         trim_history(db)
 
 
-def keep_place(db, command_key, owner, created, seconds):
+def keep_place(db, command_key, owner, created, seconds, bypassed=0):
     """Let a deferred job resume its position, so polling agents are not starved."""
     with tx(db):
         db.execute("DELETE FROM deferrals WHERE expires<?", (NOW(),))
-        db.execute("INSERT OR REPLACE INTO deferrals VALUES(?,?,?,?)",
-                   (command_key, owner[:80], created, NOW() + seconds))
+        db.execute(
+            """INSERT INTO deferrals(command_key,owner,created,expires,bypassed) VALUES(?,?,?,?,?)
+               ON CONFLICT DO UPDATE SET created=min(created,excluded.created),
+               expires=max(expires,excluded.expires),bypassed=max(bypassed,excluded.bypassed)""",
+            (command_key, owner[:80], created, NOW() + seconds, bypassed or 0),
+        )
 
 
 def resume_place(db, command_key, owner):
-    """Claim a kept place inside the caller's transaction. Return when the job first queued."""
+    """Claim a kept place in the caller's transaction. Return its first queue time and bypasses."""
     row = db.execute(
         """DELETE FROM deferrals WHERE command_key=? AND owner=? AND expires>=?
-           RETURNING created""",
+           RETURNING created,bypassed""",
         (command_key, owner[:80], NOW()),
     ).fetchone()
-    return row["created"] if row else NOW()
+    return tuple(row) if row else (NOW(), 0)
 
 
 def report_usage(db, ident, used):
-    """Publish a running job's memory. Skip a sample rather than delay its launcher."""
-    timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
-    db.execute("PRAGMA busy_timeout=0")
+    """Publish a running job's memory. A lost sample must never delay or stop the job."""
     try:
-        db.execute(
-            "UPDATE tickets SET used=?,resident=max(coalesce(resident,0),?) WHERE id=?",
-            (used, used, ident),
-        )
-    except sqlite3.OperationalError as exc:
-        if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY:
-            raise
-    finally:
-        db.execute(f"PRAGMA busy_timeout={timeout}")
+        timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
+        db.execute("PRAGMA busy_timeout=0")
+        try:
+            db.execute(
+                "UPDATE tickets SET used=?,resident=max(coalesce(resident,0),?) WHERE id=?",
+                (used, used, ident),
+            )
+        finally:
+            db.execute(f"PRAGMA busy_timeout={timeout}")
+    except sqlite3.Error:
+        pass  # The next sample replaces this one. A full disk is the job's own error to report.
 
 
 def status(db, policy):

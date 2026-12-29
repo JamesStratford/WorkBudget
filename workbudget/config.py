@@ -94,8 +94,8 @@ def load(root):
     raw = tomllib.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
     table(raw, "limits tasks")
     limits = raw.get("limits", {})
-    table(limits, "slots threads spare_threads reserve_mib exclusive queue_timeout patience max_bypass "
-          "cpu desktop_threads")
+    table(limits, "slots threads spare_threads reserve_mib exclusive queue_timeout patience "
+          "max_bypass cpu desktop_threads")
     allowed = affinity()
     slots = number(limits.get("slots", 2), "slots", 1, 64)
     sharing = limits.get("cpu", "shared")

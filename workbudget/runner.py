@@ -131,14 +131,30 @@ def uses_gpu(cmd):
 
 
 def explain_not_started(db, ident, policy, blocker, rc):
-    """Print the reason and the caller's options, and return how long to keep its place."""
+    """Return the reason and the caller's options, and how long to keep its place."""
     situation = advice.Situation(db, ident, policy)
     kept = advice.place_kept(situation) if rc == DEFERRED_EXIT else 0
     lines = [f"NOT STARTED (exit {rc}). Your command did not run and changed nothing."]
     lines += situation.explain(blocker) + situation.options(blocker, kept)
+    return lines, kept
+
+
+def report(lines):
     for line in lines:
         print("[workbudget] " + line, file=sys.stderr, flush=True)
-    return kept
+
+
+def leave_queue(db, ident, policy, blocker, rc):
+    """Tell the caller why its job did not start. Record-keeping cannot change that answer."""
+    lines, kept = explain_not_started(db, ident, policy, blocker, rc)
+    report(lines)
+    try:
+        if kept:
+            row = db.execute("SELECT * FROM tickets WHERE id=?", (ident,)).fetchone()
+            keep_place(db, row["command_key"], row["owner"], row["created"], kept, row["bypassed"])
+        record_unstarted(db, ident, rc, "deferred" if rc == DEFERRED_EXIT else "timeout")
+    except sqlite3.Error as exc:
+        report([f"could not record this wait, so its place may be lost: {exc}"])
 
 
 def queue_job(db, policy, args):
@@ -149,13 +165,14 @@ def queue_job(db, policy, args):
     queue_timeout = getattr(args, "queue_timeout", None) or policy.queue_timeout
     command_key, command = fingerprint(args.command, Path.cwd()), label(args.command)
     now = time.time()
-    created = now if override else resume_place(db, command_key, args.owner)
+    created, bypassed = (now, 0) if override else resume_place(db, command_key, args.owner)
     return ticket(
         db, args.kind or kind, args.owner, 1 if args.blocking else 2,
         args.memory or max(default, similar_memory(db, command)), args.drives,
         solo=solo, queue_timeout=queue_timeout + round(now - created), created=created,
         command=command, command_key=command_key,
         gpu=getattr(args, "gpu", False) or uses_gpu(args.command),
+        claimed=args.memory is not None, bypassed=bypassed,
     )
 
 
@@ -169,18 +186,18 @@ def check(db, policy, args):
     time.sleep(0.5)
     cpu = busy(before)
     rc = 0
+    lines = ["CAN START NOW."]
     try:
         with tx(db):
             ident = queue_job(db, policy, args)
             slot, blocker = admit_in_transaction(db, ident, cpu, policy)
             if slot is None:
                 rc = DEFERRED_EXIT
-                explain_not_started(db, ident, policy, blocker, rc)
+                lines, _ = explain_not_started(db, ident, policy, blocker, rc)
             raise Preview
     except Preview:
         pass
-    if rc == 0:
-        print("[workbudget] CAN START NOW.", file=sys.stderr)
+    report(lines)  # Every launcher would wait on a blocked terminal inside the transaction.
     return rc
 
 
@@ -277,15 +294,11 @@ def foreground(db, policy, args):
         return rc
     except Deferred as exc:
         rc = DEFERRED_EXIT
-        row = db.execute("SELECT * FROM tickets WHERE id=?", (ident,)).fetchone()
-        kept = explain_not_started(db, ident, policy, exc, rc)
-        keep_place(db, row["command_key"], row["owner"], row["created"], kept)
-        record_unstarted(db, ident, rc, "deferred")
+        leave_queue(db, ident, policy, exc, rc)
         return rc
     except QueueTimeout as exc:
         rc = TIMEOUT_EXIT
-        explain_not_started(db, ident, policy, exc, rc)
-        record_unstarted(db, ident, rc, "timeout")
+        leave_queue(db, ident, policy, exc, rc)
         raise
     except KeyboardInterrupt:
         rc = 130
