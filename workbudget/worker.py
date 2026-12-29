@@ -5,10 +5,11 @@ import subprocess as sp
 import sys
 import time
 from pathlib import Path
+from uuid import uuid4
 
-from . import queue
+from . import queue, results
 from .queue import put, stat, ticket, tx
-from .windows import birth
+from .windows import birth, cancel, cancellation
 
 
 def enqueue(db, tasks, name):
@@ -41,25 +42,29 @@ def finish(db, tasks, row, rc, *, ident=None, metrics=(0, 0, 0, 0), ended=None):
             db, ident, rc, metrics, named=True, ended=ended
         ):
             return  # The task launcher already acknowledged this attempt.
-        name = row["name"]
-        if rc:
-            retry(db, name, row["failures"])
-            return
-        now = time.time()
-        put(db, "done:" + name, now)
-        db.execute(
-            "UPDATE dependencies SET required=0 WHERE prerequisite=? AND required<=?",
-            (name, row["seq"]),
-        )
-        if db.execute("DELETE FROM inbox WHERE name=? AND seq=?", (name, row["seq"])).rowcount:
-            db.execute("DELETE FROM dependencies WHERE task=?", (name,))
-            return
-        # A request arrived while this generation was running.
-        task = tasks[name]
-        db.execute(
-            "UPDATE inbox SET first=?,due=?,failures=0 WHERE name=?",
-            (now, now + max(task.cooldown, task.delay), name),
-        )
+        task = tasks.get(row["name"])
+        delay = max(task.cooldown, task.delay) if task else 0
+        acknowledge(db, row, rc, time.time() if ended is None else ended, delay)
+
+
+def acknowledge(db, row, rc, ended, delay):
+    name = row["name"]
+    if rc:
+        retry(db, name, row["failures"])
+        return
+    put(db, "done:" + name, ended)
+    db.execute(
+        "UPDATE dependencies SET required=0 WHERE prerequisite=? AND required<=?",
+        (name, row["seq"]),
+    )
+    if db.execute("DELETE FROM inbox WHERE name=? AND seq=?", (name, row["seq"])).rowcount:
+        db.execute("DELETE FROM dependencies WHERE task=?", (name,))
+        return
+    # A request arrived while this generation was running.
+    db.execute(
+        "UPDATE inbox SET first=?,due=?,failures=0 WHERE name=?",
+        (ended, ended + delay, name),
+    )
 
 
 def retry(db, name, failures):
@@ -84,8 +89,46 @@ def ready(db, tasks):
         yield row
 
 
-def launch(*args):
-    return [sys.executable, "-I", str(Path(__file__).with_name("__main__.py")), *args]
+def run_launcher(name, ident, seq):
+    token = uuid4().hex
+    script = str(Path(__file__).with_name("__main__.py"))
+    cmd = [sys.executable, "-I", script, "_task", name, str(ident), str(seq), token]
+    with cancellation(token) as event, sp.Popen(cmd, stdin=sp.DEVNULL) as child:
+        try:
+            while True:
+                try:
+                    return child.wait(timeout=0.1)
+                except sp.TimeoutExpired:
+                    continue
+        except KeyboardInterrupt:
+            cancel(event)
+            # Let the launcher stop the command tree and commit its own result.
+            child.wait()
+            raise
+
+
+def reconcile(db, ident, exit_code=1):
+    """A launcher exit alone cannot prove that its command passed."""
+    ticket_owner = db.execute("SELECT pid,born FROM tickets WHERE id=?", (ident,)).fetchone()
+    if ticket_owner and ticket_owner["pid"] != os.getpid():
+        # A venv redirector can exit while the interpreter still owns the slot.
+        if birth(ticket_owner["pid"]) in (-1, ticket_owner["born"]):
+            return None
+    row = db.execute(
+        """SELECT a.id,a.owner AS name,a.started,a.seq,i.failures
+           FROM attempts a JOIN inbox i ON i.name=a.owner WHERE a.id=?""", (ident,)
+    ).fetchone()
+    if not row:
+        return exit_code  # Already committed by the launcher.
+    result = results.read(db, row, row["seq"])
+    estimated = result is None
+    if estimated:
+        result = results.Result(exit_code or 1, (0, 0, 0, 0), queue.NOW(), 0)
+    queue.record_completion(
+        db, ident, result.rc, result.metrics, named=True, recovered=estimated, ended=result.ended
+    )
+    acknowledge(db, row, result.rc, result.ended, result.delay)
+    return result.rc
 
 
 def recover(db):
@@ -93,12 +136,11 @@ def recover(db):
     queue.reap(db)
     # If the dispatcher also died, no parent is left to receive the exit code.
     abandoned = db.execute(
-        """SELECT a.id,a.owner,i.failures FROM attempts a JOIN inbox i ON i.name=a.owner
+        """SELECT a.id FROM attempts a
            WHERE NOT EXISTS (SELECT 1 FROM tickets t WHERE t.id=a.id)"""
     ).fetchall()
     for attempt in abandoned:
-        queue.record_completion(db, attempt["id"], 1, (0, 0, 0, 0), named=True, recovered=True)
-        retry(db, attempt["owner"], attempt["failures"])
+        reconcile(db, attempt["id"])
 
 
 def claim(db, policy, tasks, cpu):
@@ -184,11 +226,11 @@ def serve(db, policy, tasks):
             cpu = queue.busy(prev)
             prev = queue.system()
             with tx(db):
+                ident, row, why = claim(db, policy, tasks, cpu)
                 pending = {r[0] for r in db.execute("SELECT name FROM inbox")}
                 if not pending:
                     put(db, "worker", 0)
                     return 0
-                ident, row, why = claim(db, policy, tasks, cpu)
             # Report missing configuration only after recovery has committed.
             if pending.isdisjoint(tasks):
                 names = ", ".join(sorted(pending))
@@ -204,18 +246,19 @@ def serve(db, policy, tasks):
                 continue
             name = row["name"]
             try:
-                rc = sp.call(launch("_task", name, str(ident), str(row["seq"])), stdin=sp.DEVNULL)
+                rc = run_launcher(name, ident, row["seq"])
             except KeyboardInterrupt:
                 # The child may have exited before it could record the interrupt.
-                finish(db, tasks, row, 130, ident=ident)
+                with tx(db):
+                    reconcile(db, ident, 130)
                 raise
             except OSError:
-                finish(db, tasks, row, 1, ident=ident)
+                with tx(db):
+                    reconcile(db, ident)
                 raise
-            # A successful command can also lose its acknowledgement to a busy
-            # database. Use the returned exit code before considering a retry.
             if db.execute("SELECT 1 FROM attempts WHERE id=?", (ident,)).fetchone():
-                finish(db, tasks, row, rc, ident=ident)
+                with tx(db):
+                    rc = reconcile(db, ident, rc)
             if rc:
                 print(
                     f"[workbudget] {name} exited {rc}, retry scheduled",

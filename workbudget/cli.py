@@ -41,12 +41,15 @@ def main():
 
 def _main():
     try:
-        if len(sys.argv) == 5 and sys.argv[1] == "_task":
+        if len(sys.argv) in (5, 6) and sys.argv[1] == "_task":
             root = config.home()
             policy, tasks = config.load(root)
             name = sys.argv[2]
             with closing(queue.connect(root)) as db:
-                return runner.named(db, policy, name, tasks, int(sys.argv[3]), int(sys.argv[4]))
+                token = sys.argv[5] if len(sys.argv) == 6 else None
+                return runner.named(
+                    db, policy, name, tasks, int(sys.argv[3]), int(sys.argv[4]), token
+                )
         cli = parser()
         args = cli.parse_args()
         if args.action == "run":
@@ -84,13 +87,15 @@ def _main():
                     pid = int(queue.stat(db, "worker"))
                     if pid and queue.birth(pid) in (-1, queue.stat(db, "born")):
                         raise ValueError("Stop the worker before removing tasks")
+                    if not db.execute("SELECT 1 FROM inbox WHERE name=?", (args.name,)).fetchone():
+                        raise ValueError("No pending task with that name")
+                    # Recovery itself can successfully complete the requested generation.
                     worker.recover(db)
                     if db.execute(
                         "SELECT 1 FROM tickets WHERE priority=3 AND owner=?", (args.name,)
                     ).fetchone():
                         raise ValueError("Wait for the running task before removing it")
-                    if not db.execute("DELETE FROM inbox WHERE name=?", (args.name,)).rowcount:
-                        raise ValueError("No pending task with that name")
+                    db.execute("DELETE FROM inbox WHERE name=?", (args.name,))
                     db.execute("DELETE FROM dependencies WHERE task=?", (args.name,))
                     # A resubmitted prerequisite starts counting from one again.
                     db.execute(

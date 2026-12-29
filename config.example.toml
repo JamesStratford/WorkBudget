@@ -3,6 +3,7 @@
 [limits]
 slots = 2
 threads = 4
+# spare_threads = 2  # Optional extra slot for small foreground builds and tests.
 exclusive = ["blender", "index"]
 # reserve_mib = 4096
 

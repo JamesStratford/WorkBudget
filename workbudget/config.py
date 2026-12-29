@@ -6,7 +6,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-from .windows import affinity, partitions, physical_mib
+from .windows import affinity, command_line, partitions, physical_mib
 
 
 @dataclass(frozen=True)
@@ -14,6 +14,12 @@ class Policy:
     masks: list[int]
     reserve_mib: int
     exclusive: tuple[str, ...]
+    spare_mask: int = 0
+
+    def mask(self, slot):
+        if slot == len(self.masks) and self.spare_mask:
+            return self.spare_mask
+        return self.masks[slot]
 
 
 @dataclass(frozen=True)
@@ -30,7 +36,10 @@ class Task:
 
 def home():
     override = os.getenv("WORKBUDGET_HOME")
-    path = Path(override) if override else Path(os.environ["LOCALAPPDATA"]) / "WorkBudgetCLI"
+    local = os.getenv("LOCALAPPDATA")
+    if not override and not local:
+        raise ValueError("LOCALAPPDATA is missing. Set WORKBUDGET_HOME to an absolute path")
+    path = Path(override) if override else Path(local) / "WorkBudgetCLI"
     if not path.is_absolute():
         raise ValueError("WORKBUDGET_HOME must be absolute")
     return path.resolve()
@@ -70,14 +79,19 @@ def load(root):
     raw = tomllib.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
     table(raw, "limits tasks")
     limits = raw.get("limits", {})
-    table(limits, "slots threads reserve_mib exclusive")
+    table(limits, "slots threads spare_threads reserve_mib exclusive")
+    allowed = affinity()
     masks = partitions(
-        affinity(),
+        allowed,
         number(limits.get("slots", 2), "slots", 1, 64),
         number(limits.get("threads", 4), "threads", 1, 64),
     )
     reserve = number(limits.get("reserve_mib", min(6144, physical_mib() // 4)), "reserve_mib", 0)
-    policy = Policy(masks, reserve, tuple(names(limits.get("exclusive", ["blender", "index"]))))
+    extra = number(limits.get("spare_threads", 0), "spare_threads", 0, 2)
+    unused = allowed & ~sum(masks)
+    spare = partitions(unused, 1, extra)[0] if extra and unused else 0
+    exclusive = tuple(names(limits.get("exclusive", ["blender", "index"])))
+    policy = Policy(masks, reserve, exclusive, spare)
     tasks = {}
     entries = raw.get("tasks", {})
     if not isinstance(entries, dict):
@@ -89,10 +103,11 @@ def load(root):
         cwd = item.get("cwd")
         if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) for x in cmd):
             raise ValueError(f"{name} needs a command array")
+        command_line(cmd)
         exe = Path(cmd[0])
         if not exe.is_absolute() or exe.suffix.lower() != ".exe":
             raise ValueError(f"{name} needs an absolute .exe path")
-        if not isinstance(cwd, str) or not Path(cwd).is_absolute():
+        if not isinstance(cwd, str) or "\0" in cwd or not Path(cwd).is_absolute():
             raise ValueError(f"{name} needs an absolute cwd")
         tasks[name] = Task(
             cmd,
