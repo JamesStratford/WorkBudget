@@ -3,14 +3,17 @@
 import hashlib
 import json
 import os
+import re
 import shutil
+import sqlite3
 import subprocess as sp
 import sys
+import time
 from pathlib import Path
 
 from . import worker
 from .queue import SHARED, complete, register_check, stat, ticket, tx, wait
-from .windows import birth, confine, usage
+from .windows import birth, confine, execute, timestamp, usage
 
 
 def join_key(cmd, timeout):
@@ -32,7 +35,7 @@ def join_key(cmd, timeout):
     return hashlib.sha256(json.dumps(data).encode()).hexdigest()
 
 
-def run(command, threads, timeout, cwd=None, background=False):
+def run(command, threads, timeout, *, job, cwd=None):
     env = dict(
         os.environ,
         WORKBUDGET_ACTIVE=str(threads),
@@ -43,9 +46,8 @@ def run(command, threads, timeout, cwd=None, background=False):
     )
     cmd = [shutil.which(command[0]) or command[0], *command[1:]]
     try:
-        return sp.run(
-            cmd, env=env, cwd=cwd, timeout=timeout, stdin=sp.DEVNULL if background else None
-        ).returncode
+        # The dispatcher already launches named tasks with stdin closed.
+        return execute(job, cmd, env, cwd, timeout)
     except sp.TimeoutExpired:
         print("[workbudget] job exceeded time limit", file=sys.stderr)
         return 124
@@ -55,21 +57,52 @@ def run(command, threads, timeout, cwd=None, background=False):
 
 
 def classify(cmd):
-    tool = Path(cmd[0]).stem.casefold()
+    tool = re.sub(r"\.(exe|cmd|bat|com)$", "", Path(cmd[0]).name.casefold())
     if tool == "blender":
         return "blender", 4096
     if tool in ("ffmpeg", "shadercompiler"):
         return "bulk", 2048
-    if "test" in cmd[:4] or tool in ("pytest", "vstest.console"):
+    if tool in ("pytest", "py.test", "vstest.console"):
+        return "tests", 1536
+    if re.fullmatch(r"py(?:thonw?)?(?:\d+(?:\.\d+)*)?", tool):
+        for index, arg in enumerate(cmd[1:], 1):
+            if arg == "-m":
+                if index + 1 < len(cmd) and cmd[index + 1] in ("pytest", "unittest"):
+                    return "tests", 1536
+                break
+            if arg in ("-c", "--", "-") or not arg.startswith("-"):
+                break
+    elif "test" in cmd[1:4]:
         return "tests", 1536
     return "build", 1536
+
+
+def account(db, record, *args, **kwargs):
+    """Retry transient writer contention without changing a finished command's result."""
+    ended = time.time()
+    try:
+        original = db.execute("PRAGMA busy_timeout").fetchone()[0]
+        try:
+            db.execute(f"PRAGMA busy_timeout={min(original, 1000)}")
+            for attempt in range(3):
+                try:
+                    record(db, *args, ended=ended, **kwargs)
+                    return
+                except sqlite3.OperationalError as exc:
+                    if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY or attempt == 2:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
+        finally:
+            db.execute(f"PRAGMA busy_timeout={original}")
+    except sqlite3.Error as exc:
+        print(f"[workbudget] accounting failed: {exc}", file=sys.stderr)
 
 
 def foreground(db, policy, args):
     owner, cmd, timeout = args.owner, args.command, args.timeout
     if os.environ.get("WORKBUDGET_ACTIVE"):
-        confine()
-        return run(cmd, int(os.environ["WORKBUDGET_ACTIVE"]), timeout)
+        with confine() as job:
+            return run(cmd, int(os.environ["WORKBUDGET_ACTIVE"]), timeout, job=job)
     kind, mb = classify(cmd)
     key = join_key(cmd, timeout)
     with tx(db):
@@ -78,7 +111,8 @@ def foreground(db, policy, args):
         )
         if key:
             register_check(db, key, ident)
-    job = None
+    metrics = (0, 0, 0, 0)
+    finished = None
     rc = 1
     try:
         slot = wait(db, ident, policy)
@@ -87,19 +121,23 @@ def foreground(db, policy, args):
             rc = 0
             return rc
         mask = policy.masks[slot]
-        job = confine(mask, False)
         print(
             f"[workbudget] slot {slot}, {args.kind or kind}, {mask.bit_count()} threads",
             file=sys.stderr,
             flush=True,
         )
-        rc = run(cmd, mask.bit_count(), timeout)
+        with confine(mask) as job:
+            try:
+                rc = run(cmd, mask.bit_count(), timeout, job=job)
+            finally:
+                finished = job.finished or timestamp()
+                metrics = usage(job.handle)
         return rc
     except KeyboardInterrupt:
         rc = 130
         raise
     finally:
-        complete(db, ident, rc, usage(job) if job else (0, 0, 0, 0))
+        account(db, complete, ident, rc, metrics, finished=finished)
 
 
 def named(db, policy, name, tasks, ident, seq):
@@ -125,17 +163,19 @@ def named(db, policy, name, tasks, ident, seq):
         db.execute(
             "UPDATE tickets SET pid=?,born=? WHERE id=?", (os.getpid(), birth(os.getpid()), ident)
         )
-    job = None
+    metrics = (0, 0, 0, 0)
     rc = 1
     try:
         task = tasks[name]
         mask = policy.masks[row["slot"]]
-        job = confine(mask, True)
-        rc = run(task.command, mask.bit_count(), 2700, cwd=task.cwd, background=True)
+        with confine(mask, True) as job:
+            try:
+                rc = run(task.command, mask.bit_count(), 2700, job=job, cwd=task.cwd)
+            finally:
+                metrics = usage(job.handle)
         return rc
     except KeyboardInterrupt:
         rc = 130
         raise
     finally:
-        metrics = usage(job) if job else (0, 0, 0, 0)
-        worker.finish(db, tasks, pending, rc, ident=ident, metrics=metrics)
+        account(db, worker.finish, tasks, pending, rc, ident=ident, metrics=metrics)

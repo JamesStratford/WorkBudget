@@ -36,7 +36,7 @@ All WorkBudget options go **before the owner**. Arguments after it belong to the
 | Setting | Behaviour |
 | --- | --- |
 | CPU | By default two slots each get up to four logical CPUs. The launcher reduces these counts to fit its available affinity mask. |
-| Memory | Keep a quarter of physical RAM free up to 6,144 MiB. Count new reservations for 30 seconds and consider observed peaks from the last five successful jobs of each kind. |
+| Memory | Keep a quarter of physical RAM free up to 6,144 MiB. Count new reservations for 30 seconds. Each admission decision refreshes waiting estimates from the last five successful jobs of each kind, keeping the requested memory as a minimum. |
 | Load | Defer new jobs at 92% CPU utilisation and named background tasks at 80%. After 90 seconds a lone foreground job can use half the usual reserve if CPU is below 80%. |
 | Order | Urgent jobs (`--blocking`) precede ordinary jobs, followed by background tasks. Waiting jobs gain priority every two minutes. An ineligible job does not block eligible work. |
 | Disk | Jobs declaring overlapping `--drives` wait for one another. For example, `CD` reserves C and D. |
@@ -45,7 +45,11 @@ All WorkBudget options go **before the owner**. Arguments after it belong to the
 
 `--memory` is an estimate in MiB. The defaults are 1,536 for builds and tests, 4,096 for Blender and 2,048 for FFmpeg and ShaderCompiler. `--kind` groups similar jobs for peak estimates and exclusivity. The observed contribution is capped at 8,192 MiB. RAM and drive reservations are cooperative. They cannot evict processes or throttle unrelated applications.
 
-Jobs run below normal priority. The launcher sets `OMP_NUM_THREADS` and `DOTNET_PROCESSOR_COUNT` to the slot width and disables .NET compiler sharing and MSBuild node reuse for the child. Nested foreground calls share the outer slot. Each launcher ends its own remaining descendants when it exits, including on timeout.
+The `tests` workload includes `pytest`, `python -m pytest`, `python -m unittest`, `vstest.console` and `dotnet test`. An explicit `--kind` overrides automatic classification.
+
+Jobs run below normal priority. The launcher sets `OMP_NUM_THREADS` and `DOTNET_PROCESSOR_COUNT` to the slot width and disables .NET compiler sharing and MSBuild node reuse for the child. Nested foreground calls share the outer slot. Each launcher stops its command tree before recording results, including on timeout.
+
+If the queue database remains locked after bounded retries, the foreground launcher warns on stderr and preserves the command's exit code. History may be incomplete. The next admission removes tickets left by exited launchers.
 
 ## Configure the shared profile
 
@@ -107,7 +111,7 @@ No agent hooks, model credentials or network services are required. Only wrapped
 
 When **only a pass/fail result matters**, simultaneous read-only `dotnet test` invocations can share a successful run. Set `WORKBUDGET_CHECK_KEY` for that invocation to a 64-character lowercase SHA-256 digest covering all immutable verification inputs. The launcher also compares the working directory, executable, arguments, timeout and environment by digest. It never reuses a completed historical run. A failed or interrupted predecessor leaves its follower to run independently.
 
-Matching requests compete for admission using their own priority and resource estimates. Once one starts, the others wait for its result. If it fails or its launcher disappears, the remaining requests compete for admission again.
+Matching requests compete for admission using their own priority and resource estimates. Once one starts, the others wait for its result. Only requests registered before the command exits can share that result, even if recording it takes longer. If it fails or its launcher disappears, the remaining requests compete for admission again.
 
 Leave this unset for mutable checkouts, separate reports, coverage files or commands with side effects. WorkBudget cannot validate the completeness of a fingerprint.
 

@@ -34,10 +34,12 @@ def enqueue(db, tasks, name):
         )
 
 
-def finish(db, tasks, row, rc, *, ident=None, metrics=(0, 0, 0, 0)):
+def finish(db, tasks, row, rc, *, ident=None, metrics=(0, 0, 0, 0), ended=None):
     """Acknowledge exactly the admitted generation as its ticket is released."""
     with tx(db):
-        if ident is not None and not queue.record_completion(db, ident, rc, metrics, named=True):
+        if ident is not None and not queue.record_completion(
+            db, ident, rc, metrics, named=True, ended=ended
+        ):
             return  # The task launcher already acknowledged this attempt.
         name = row["name"]
         if rc:
@@ -69,12 +71,6 @@ def retry(db, name, failures):
 
 def ready(db, tasks):
     rows = {r["name"]: r for r in db.execute("SELECT * FROM inbox ORDER BY first,rowid")}
-    if rows and rows.keys().isdisjoint(tasks):
-        names = ", ".join(sorted(rows))
-        raise ValueError(
-            f"Unconfigured pending tasks: {names}. Restore their configuration "
-            "or remove each request with 'workbudget forget NAME'."
-        )
     satisfied = {
         (r["task"], r["prerequisite"])
         for r in db.execute("SELECT task,prerequisite FROM dependencies WHERE required=0")
@@ -92,8 +88,8 @@ def launch(*args):
     return [sys.executable, "-I", str(Path(__file__).with_name("__main__.py")), *args]
 
 
-def claim(db, policy, tasks, cpu):
-    """Refresh ready tickets and reserve one slot in the same transaction."""
+def recover(db):
+    """Account for dead launchers in the caller's transaction, even for obsolete tasks."""
     queue.reap(db)
     # If the dispatcher also died, no parent is left to receive the exit code.
     abandoned = db.execute(
@@ -103,6 +99,11 @@ def claim(db, policy, tasks, cpu):
     for attempt in abandoned:
         queue.record_completion(db, attempt["id"], 1, (0, 0, 0, 0), named=True, recovered=True)
         retry(db, attempt["owner"], attempt["failures"])
+
+
+def claim(db, policy, tasks, cpu):
+    """Refresh ready tickets and reserve one slot in the same transaction."""
+    recover(db)
     # Old profiles and newly configured edges can lack a requirement. Capture
     # the current generation once, preserving any progress already recorded.
     pending = dict(db.execute("SELECT name,seq FROM inbox"))
@@ -183,10 +184,18 @@ def serve(db, policy, tasks):
             cpu = queue.busy(prev)
             prev = queue.system()
             with tx(db):
-                if not db.execute("SELECT 1 FROM inbox").fetchone():
+                pending = {r[0] for r in db.execute("SELECT name FROM inbox")}
+                if not pending:
                     put(db, "worker", 0)
                     return 0
                 ident, row, why = claim(db, policy, tasks, cpu)
+            # Report missing configuration only after recovery has committed.
+            if pending.isdisjoint(tasks):
+                names = ", ".join(sorted(pending))
+                raise ValueError(
+                    f"Unconfigured pending tasks: {names}. Restore their configuration "
+                    "or remove each request with 'workbudget forget NAME'."
+                )
             if not row:
                 if why and why != last:
                     print("[workbudget] waiting for " + why, file=sys.stderr, flush=True)
@@ -203,9 +212,11 @@ def serve(db, policy, tasks):
             except OSError:
                 finish(db, tasks, row, 1, ident=ident)
                 raise
-            if rc:
-                # The child may have failed before it could acknowledge the request.
+            # A successful command can also lose its acknowledgement to a busy
+            # database. Use the returned exit code before considering a retry.
+            if db.execute("SELECT 1 FROM attempts WHERE id=?", (ident,)).fetchone():
                 finish(db, tasks, row, rc, ident=ident)
+            if rc:
                 print(
                     f"[workbudget] {name} exited {rc}, retry scheduled",
                     file=sys.stderr,

@@ -1,11 +1,16 @@
 """Windows process identity, host load and Job Object accounting (64-bit)."""
 
 import ctypes as C
+import subprocess
 import sys
+from contextlib import contextmanager
 from ctypes import wintypes as W
+from dataclasses import dataclass
 
 if sys.platform != "win32" or C.sizeof(C.c_void_p) != 8:
     raise SystemExit("WorkBudget requires 64-bit Python on Windows.")
+
+import _winapi
 
 K = C.WinDLL("kernel32", use_last_error=True)
 K.OpenProcess.restype = W.HANDLE
@@ -17,7 +22,18 @@ K.GetCurrentProcess.restype = W.HANDLE
 K.CreateJobObjectW.restype = W.HANDLE
 K.SetInformationJobObject.argtypes = [W.HANDLE, W.DWORD, C.c_void_p, W.DWORD]
 K.AssignProcessToJobObject.argtypes = [W.HANDLE, W.HANDLE]
+K.TerminateJobObject.argtypes = [W.HANDLE, W.UINT]
+K.ResumeThread.argtypes = [W.HANDLE]
+K.GetSystemTimePreciseAsFileTime.argtypes = [C.POINTER(C.c_uint64)]
+K.GetSystemTimePreciseAsFileTime.restype = None
 K.QueryInformationJobObject.argtypes = [W.HANDLE, W.DWORD, C.c_void_p, W.DWORD, C.c_void_p]
+
+
+def timestamp():
+    """Return Windows FILETIME ticks, comparable with GetProcessTimes."""
+    t = C.c_uint64()
+    K.GetSystemTimePreciseAsFileTime(t)
+    return t.value
 
 
 def birth(pid):
@@ -98,9 +114,16 @@ class Limits(C.Structure):
     ]
 
 
+@dataclass
+class Job:
+    handle: int
+    finished: int | None = None
+
+
+@contextmanager
 def confine(mask=None, background=False):
-    # With KILL_ON_JOB_CLOSE the launcher must own the handle until it exits.
-    # A nested launcher needs its own lifetime, but inherits the outer slot's limits.
+    # Keep the launcher outside the job so it can terminate the entire command
+    # tree before doing any potentially blocking accounting.
     job = K.CreateJobObjectW(None, None)
     if not job:
         raise C.WinError(C.get_last_error())
@@ -109,13 +132,42 @@ def confine(mask=None, background=False):
         limits.flags |= 0x20 | 0x10
         limits.priority = 0x40 if background else 0x4000
         limits.mask = mask
-    if not K.SetInformationJobObject(
-        job, 9, C.byref(limits), C.sizeof(limits)
-    ) or not K.AssignProcessToJobObject(job, K.GetCurrentProcess()):
-        error = C.get_last_error()
+    try:
+        if not K.SetInformationJobObject(job, 9, C.byref(limits), C.sizeof(limits)):
+            raise C.WinError(C.get_last_error())
+        yield Job(job)
+    finally:
         K.CloseHandle(job)
-        raise C.WinError(error)
-    return job
+
+
+def execute(job, cmd, env, cwd, timeout):
+    # Popen discards the primary thread handle. Retain it until the suspended
+    # child belongs to the job, before it has a chance to spawn descendants.
+    process, thread, _, _ = _winapi.CreateProcess(
+        None, subprocess.list2cmdline(cmd), None, None, False, 0x00000004,  # CREATE_SUSPENDED
+        env, str(cwd) if cwd is not None else None, subprocess.STARTUPINFO(),
+    )
+    assigned = False
+    try:
+        assigned = K.AssignProcessToJobObject(job.handle, process)
+        if not assigned or K.ResumeThread(thread) == -1:
+            raise C.WinError(C.get_last_error())
+        if _winapi.WaitForSingleObject(process, timeout * 1000) == _winapi.WAIT_TIMEOUT:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        created, ended, kernel, user = (C.c_uint64() for _ in range(4))
+        if K.GetProcessTimes(process, created, ended, kernel, user):
+            job.finished = ended.value
+        return _winapi.GetExitCodeProcess(process)
+    finally:
+        try:
+            if assigned:
+                if not K.TerminateJobObject(job.handle, 1):
+                    raise C.WinError(C.get_last_error())
+            else:
+                _winapi.TerminateProcess(process, 1)
+        finally:
+            K.CloseHandle(thread)
+            K.CloseHandle(process)
 
 
 def usage(job):
