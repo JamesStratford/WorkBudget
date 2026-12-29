@@ -119,6 +119,18 @@ exclusive = ["index", "render", "blender"]
 
 `workbudget status` shows the active profile, CPU use, available memory, reservations, queue and recent completions. Active slots show execution time and queue wait separately. History keeps the last 5,000 runs, deferrals and timeouts, with the last reason each job waited. The peak shown is job commit, which can exceed the physical memory used for estimates. I/O counts include cached files and pipes. Use short, non-sensitive owner labels. The database records labels, timings, process identities, resource estimates and counts. It stores a short command label, such as `dotnet test Api.Tests`, and a hash of the full command. The label is the program and, where recognised, its subcommand, module, script or build target. It does not store option values, full command lines or captured output.
 
+### Fit more jobs together
+
+WorkBudget samples each job's threads, disk traffic and memory every two seconds. It keeps the rate that a job stays under 80% of the time, and predicts the next run from the last ten runs of the same command. With no such runs it uses commands that have the same label, once there are three. A running job counts for whichever is higher, its prediction or its real use after the first 20 seconds.
+
+| `packing` | Behaviour |
+| --- | --- |
+| `"shadow"` | The default. Admission does not change. `workbudget status` estimates the waiting that packing would have avoided, and counts the jobs it would have held for a disk. |
+| `"on"` | Measured jobs can start beyond `slots`, up to one less than `max_jobs`, while their predicted threads fit the shared CPUs and the CPU has that much idle capacity. The memory rules still apply. Jobs moving 10 MiB/s or more share a drive only up to `disk_mib_s` together. |
+| `"off"` | Neither act nor estimate. Required with `cpu = "pinned"`. |
+
+At most `slots` jobs with no usable history run at once. Measured jobs cannot take those places, or the last of `max_jobs`, so a new command gets its turn. A run that failed within 20 seconds is not used for prediction. A job alone on its drive is never held for the disk, and foreground jobs never wait for the disk use of background tasks. The drive is the one holding the working folder. Disk rates include cached files and pipes, so they can overstate the load on the drive. History also stores how busy the drive was during each job, including use by other programs.
+
 ## Coalesce background work
 
 A repeated request such as refreshing a project index can be represented by a single task name. Put a fixed command in your trusted profile. Use an absolute path to an executable and an absolute working directory. Adjust both paths for your machine.

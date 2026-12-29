@@ -124,12 +124,22 @@ class Limits(C.Structure):
     ]
 
 
+@dataclass(frozen=True)
+class Sample:
+    """What a job uses now (resident MiB) and has used so far."""
+
+    time: float
+    resident: int
+    cpu: float  # Seconds.
+    transferred: int  # Bytes read and written, including those served from the file cache.
+
+
 @dataclass
 class Job:
     handle: int
     finished: int | None = None
     cancel: int | None = None
-    on_sample: Callable[[int], None] | None = None  # Receives resident MiB while running.
+    on_sample: Callable[[Sample], None] | None = None
 
     def check_cancelled(self):
         if self.cancel and K.WaitForSingleObject(self.cancel, 0) == 0:
@@ -303,7 +313,7 @@ def execute(job, cmd, env, cwd, timeout):
         while True:
             job.check_cancelled()
             if job.on_sample and time.monotonic() >= next_sample:
-                job.on_sample(resident_mib(job.handle))
+                job.on_sample(sample(job.handle))
                 next_sample = time.monotonic() + SAMPLE_SECONDS
             remaining = max(0, math.ceil((deadline - time.monotonic()) * 1000))
             status = _winapi.WaitForSingleObject(process.hProcess, min(100, remaining))
@@ -325,11 +335,62 @@ def execute(job, cmd, env, cwd, timeout):
                 K.CloseHandle(process.hProcess)
 
 
+def accounting(job):
+    """CPU seconds, bytes read and bytes written by every process the job has had."""
+    acct = (C.c_uint64 * 12)()
+    if not K.QueryInformationJobObject(job, 8, C.byref(acct), C.sizeof(acct), None):
+        return None
+    return (acct[0] + acct[1]) / 1e7, acct[9], acct[10]
+
+
+def sample(job):
+    cpu, read, written = accounting(job) or (0, 0, 0)
+    return Sample(time.monotonic(), resident_mib(job), cpu, read + written)
+
+
 def usage(job):
     limits = Limits()
-    acct = (C.c_uint64 * 12)()
-    if not K.QueryInformationJobObject(
+    used = accounting(job)
+    if not used or not K.QueryInformationJobObject(
         job, 9, C.byref(limits), C.sizeof(limits), None
-    ) or not K.QueryInformationJobObject(job, 8, C.byref(acct), C.sizeof(acct), None):
+    ):
         return (0, 0, 0, 0)
-    return (limits.peak >> 20, (acct[0] + acct[1]) / 1e7, acct[9] >> 20, acct[10] >> 20)
+    cpu, read, written = used
+    return (limits.peak >> 20, cpu, read >> 20, written >> 20)
+
+
+class DiskPerformance(C.Structure):
+    _fields_ = [
+        ("read", C.c_int64), ("written", C.c_int64), ("read_time", C.c_int64),
+        ("write_time", C.c_int64), ("idle_time", C.c_int64), ("reads", W.DWORD),
+        ("writes", W.DWORD), ("depth", W.DWORD), ("splits", W.DWORD), ("time", C.c_int64),
+        ("device", W.DWORD), ("manager", C.c_wchar * 8),
+    ]
+
+
+K.CreateFileW.argtypes = [
+    W.LPCWSTR, W.DWORD, W.DWORD, W.LPVOID, W.DWORD, W.DWORD, W.HANDLE,
+]
+K.CreateFileW.restype = W.HANDLE
+K.DeviceIoControl.argtypes = [
+    W.HANDLE, W.DWORD, W.LPVOID, W.DWORD, W.LPVOID, W.DWORD, C.POINTER(W.DWORD), W.LPVOID,
+]
+IOCTL_DISK_PERFORMANCE = 0x70020
+
+
+def drive_times(volume):
+    """Cumulative idle time and clock of a drive letter, or None where Windows has no counters."""
+    if not volume:
+        return None
+    # Requesting no access needs no administrator rights.
+    handle = K.CreateFileW(f"\\\\.\\{volume}:", 0, 3, None, 3, 0, None)
+    if handle == W.HANDLE(-1).value:
+        return None
+    try:
+        disk, size = DiskPerformance(), W.DWORD()
+        if not K.DeviceIoControl(handle, IOCTL_DISK_PERFORMANCE, None, 0, C.byref(disk),
+                                 C.sizeof(disk), C.byref(size), None):
+            return None
+        return disk.idle_time, disk.time
+    finally:
+        K.CloseHandle(handle)

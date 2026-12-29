@@ -14,13 +14,16 @@ from pathlib import Path
 
 from . import advice, results, worker
 from .commands import fingerprint, label, tool_name
+from .demand import Meter, volume_of
 from .queue import (
     BACKGROUND_PRIORITY, OVERRIDE, SHARED, Deferred, QueueTimeout, admit_in_transaction,
     complete, keep_place,
     record_unstarted, register_check, report_usage, resume_place, similar_memory, stat, ticket, tx,
     wait,
 )
-from .windows import birth, busy, cancellation, confine, execute, system, timestamp, usage
+from .windows import (
+    birth, busy, cancellation, confine, drive_times, execute, system, timestamp, usage,
+)
 
 DEFERRED_EXIT = 75  # EX_TEMPFAIL: nothing ran, and trying again later can work.
 TIMEOUT_EXIT = 125
@@ -172,7 +175,7 @@ def queue_job(db, policy, args):
         solo=solo, queue_timeout=queue_timeout + round(now - created), created=created,
         command=command, command_key=command_key,
         gpu=getattr(args, "gpu", False) or uses_gpu(args.command),
-        claimed=args.memory is not None, bypassed=bypassed,
+        claimed=args.memory is not None, bypassed=bypassed, volume=volume_of(Path.cwd()),
     )
 
 
@@ -285,7 +288,7 @@ def foreground(db, policy, args):
             flush=True,
         )
         with confine(mask) as job:
-            job.on_sample = partial(report_usage, db, ident)
+            job.on_sample = Meter(partial(report_usage, db, ident), volume_of(Path.cwd()), drive_times)
             try:
                 rc = run(cmd, threads, timeout, job=job)
             finally:
@@ -340,7 +343,7 @@ def named(db, policy, name, tasks, ident, seq, token=None):
             raise ValueError("Task solo setting changed after admission")
         mask = policy.mask(row["slot"])
         with cancellation(token) as event, confine(mask, True, cancel=event) as job:
-            job.on_sample = partial(report_usage, db, ident)
+            job.on_sample = Meter(partial(report_usage, db, ident), volume_of(task.cwd), drive_times)
             try:
                 rc = run(task.command, policy.threads(row["slot"]), 2700, job=job, cwd=task.cwd)
             finally:
