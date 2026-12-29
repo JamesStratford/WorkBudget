@@ -44,12 +44,19 @@ class Budget(unittest.TestCase):
         self.free.return_value = 8000
         self.assertEqual(self.admit(a)[1], "memory reserve")
         self.free.return_value = 16000
-        self.assertEqual(self.admit(a)[0], 1)
-        self.assertEqual(self.admit(d)[1], "all slots occupied")
+        self.assertEqual(self.admit(a)[0], queue.BACKGROUND)
+        self.assertEqual(self.admit(d)[1], "background job to finish")
+        builds = [self.new("build"), self.new("build")]
+        self.assertEqual(self.admit(builds[0])[0], 1)
+        self.assertEqual(self.admit(builds[1])[1], "all slots occupied")
+        self.db.execute("DELETE FROM tickets WHERE id=?", (builds[1],))
         queue.complete(self.db, c, 7)
-        self.assertEqual(self.admit(d)[1], "bulk disk I/O")
+        bulk = self.new("bulk", "D")
+        self.db.execute("UPDATE tickets SET drive='CD' WHERE id=?", (a,))
+        self.assertEqual(self.admit(bulk)[1], "bulk disk I/O")
+        self.db.execute("DELETE FROM tickets WHERE id IN (?,?)", (bulk, builds[0]))
         queue.complete(self.db, a, 0)
-        self.assertEqual(self.admit(d)[0], 0)
+        self.assertEqual(self.admit(d)[0], queue.BACKGROUND)
 
     def test_exclusive_kind_does_not_block_unrelated_job(self):
         a, b, c = self.new("index"), self.new("index"), self.new()
@@ -164,9 +171,9 @@ class Budget(unittest.TestCase):
     def test_impossible_memory_uses_minimum_reserve_and_refreshed_peak(self):
         with patch.object(queue, "physical_mib", return_value=8192):
             ident = queue.ticket(self.db, "tests", "exact", 2, 5120, "")
-            self.free.return_value = 8192
+            self.free.return_value = 8191
             self.assertEqual(self.admit(ident)[1], "memory reserve")
-            self.db.execute("UPDATE tickets SET created=created-91")
+            self.free.return_value = 8192
             self.assertEqual(self.admit(ident)[0], 0)
             follower = self.new()
             queue.complete(self.db, ident, 0, (5121, 0, 0, 0))
@@ -314,6 +321,18 @@ class Budget(unittest.TestCase):
                 queue.status(self.db, self.policy)
             self.assertIsNotNone(next(worker.ready(self.db, self.tasks), None))
 
+    def test_shared_slots_leave_room_for_the_desktop_and_limit_workers(self):
+        with patch.object(config, "affinity", return_value=0xFFFF):
+            policy, _ = config.load(self.root)
+            self.assertEqual(policy.masks, [0x3FFF, 0x3FFF])
+            self.assertEqual(policy.threads(0), 8)
+            self.assertEqual(policy.mask(queue.BACKGROUND), 0xFFFF)
+            (self.root / "config.toml").write_text('[limits]\ncpu="pinned"\nspare_threads=2\n')
+            policy, _ = config.load(self.root)
+            self.assertEqual(policy.masks + [policy.spare_mask], [0xF, 0xF0, 0x300])
+            self.assertEqual(policy.threads(0), 4)
+        self.assertEqual(windows.shared_pool(0b1, 2), 1)
+
     def test_sparse_affinity(self):
         self.assertEqual(windows.partitions(0b10101010, 2, 4), [10, 160])
         self.assertEqual(windows.partitions(4, 8, 4), [4])
@@ -333,9 +352,7 @@ class Budget(unittest.TestCase):
             self.assertIsNone(queue.admit(self.db, c, 20, policy, quiet=True)[0])
             self.free.return_value = 16000
             large = queue.ticket(self.db, "build", "large", 1, 4096, "")
-            background = self.new(priority=3)
-            for ident in (large, background):
-                self.assertIsNone(queue.admit(self.db, ident, 20, policy, quiet=True)[0])
+            self.assertIsNone(queue.admit(self.db, large, 20, policy, quiet=True)[0])
             self.assertEqual(queue.admit(self.db, c, 20, policy, quiet=True)[0], 2)
             self.assertEqual(policy.mask(2), 0x300)
             self.assertIsNone(queue.admit(self.db, self.new(), 10, policy, quiet=True)[0])

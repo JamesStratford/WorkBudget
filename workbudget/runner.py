@@ -9,12 +9,21 @@ import sqlite3
 import subprocess as sp
 import sys
 import time
+from functools import partial
 from pathlib import Path
 
-from . import results, worker
-from .queue import OVERRIDE, SHARED, complete, register_check, stat, ticket, tx, wait
-from .windows import birth, cancellation, confine, execute, timestamp, usage
+from . import advice, results, worker
+from .commands import fingerprint, label, tool_name
+from .queue import (
+    BACKGROUND_PRIORITY, OVERRIDE, SHARED, Deferred, QueueTimeout, admit_in_transaction,
+    complete, keep_place,
+    record_unstarted, register_check, report_usage, resume_place, similar_memory, stat, ticket, tx,
+    wait,
+)
+from .windows import birth, busy, cancellation, confine, execute, system, timestamp, usage
 
+DEFERRED_EXIT = 75  # EX_TEMPFAIL: nothing ran, and trying again later can work.
+TIMEOUT_EXIT = 125
 OVERRIDE_WARNING = (
     "Start immediately alongside other jobs, even solo jobs. "
     "This may disrupt other agents' work and reduce workstation capacity."
@@ -62,10 +71,6 @@ def run(command, threads, timeout, *, job, cwd=None):
     except FileNotFoundError as exc:
         print(f"[workbudget] {exc}: {cmd[0]}", file=sys.stderr)
         return 127
-
-
-def tool_name(executable):
-    return re.sub(r"\.(exe|cmd|bat|com)$", "", Path(executable).name.casefold())
 
 
 def python_test(args):
@@ -118,6 +123,67 @@ def classify(cmd):
     return "build", 1536
 
 
+def uses_gpu(cmd):
+    tool = tool_name(cmd[0])
+    if tool.startswith("unrealeditor"):
+        return "-nullrhi" not in [arg.casefold() for arg in cmd]
+    return tool == "blender" or (tool == "ffmpeg" and any("_nvenc" in arg for arg in cmd))
+
+
+def explain_not_started(db, ident, policy, blocker, rc):
+    """Print the reason and the caller's options, and return how long to keep its place."""
+    situation = advice.Situation(db, ident, policy)
+    kept = advice.place_kept(situation) if rc == DEFERRED_EXIT else 0
+    lines = [f"NOT STARTED (exit {rc}). Your command did not run and changed nothing."]
+    lines += situation.explain(blocker) + situation.options(blocker, kept)
+    for line in lines:
+        print("[workbudget] " + line, file=sys.stderr, flush=True)
+    return kept
+
+
+def queue_job(db, policy, args):
+    """Add this command's ticket. An earlier deferral keeps its place and its full deadline."""
+    kind, default = classify(args.command)
+    default = getattr(args, "default_memory", None) or default
+    solo, override = getattr(args, "solo", False), getattr(args, "override", False)
+    queue_timeout = getattr(args, "queue_timeout", None) or policy.queue_timeout
+    command_key, command = fingerprint(args.command, Path.cwd()), label(args.command)
+    now = time.time()
+    created = now if override else resume_place(db, command_key, args.owner)
+    return ticket(
+        db, args.kind or kind, args.owner, 1 if args.blocking else 2,
+        args.memory or max(default, similar_memory(db, command)), args.drives,
+        solo=solo, queue_timeout=queue_timeout + round(now - created), created=created,
+        command=command, command_key=command_key,
+        gpu=getattr(args, "gpu", False) or uses_gpu(args.command),
+    )
+
+
+class Preview(Exception):
+    """Roll back a trial admission."""
+
+
+def check(db, policy, args):
+    """Say whether a command could start now, without queueing or starting it."""
+    before = system()
+    time.sleep(0.5)
+    cpu = busy(before)
+    rc = 0
+    try:
+        with tx(db):
+            ident = queue_job(db, policy, args)
+            slot, blocker = admit_in_transaction(db, ident, cpu, policy)
+            if slot is None:
+                rc = DEFERRED_EXIT
+                explain_not_started(db, ident, policy, blocker, rc)
+            raise Preview
+    except Preview:
+        pass
+    if rc == 0:
+        print("[workbudget] CAN START NOW.", file=sys.stderr)
+    return rc
+
+
 def account(db, ident, rc, metrics, *, finished=None, pending=None, tasks=None, started=None):
     """Retry transient writer contention without changing a finished command's result."""
     ended = time.time()
@@ -160,24 +226,21 @@ def account(db, ident, rc, metrics, *, finished=None, pending=None, tasks=None, 
 
 
 def foreground(db, policy, args):
-    owner, cmd, timeout = args.owner, args.command, args.timeout
+    cmd, timeout = args.command, args.timeout
     solo = getattr(args, "solo", False)
     override = getattr(args, "override", False)
-    queue_timeout = getattr(args, "queue_timeout", None) or policy.queue_timeout
     if os.environ.get("WORKBUDGET_ACTIVE"):
         if solo or override:
             raise ValueError("Use --solo or --override on the outer job. Nested jobs share its slot.")
         with confine() as job:
             return run(cmd, int(os.environ["WORKBUDGET_ACTIVE"]), timeout, job=job)
-    kind, mb = classify(cmd)
+    # Asking for a deadline or for exclusive use is already a decision to wait.
+    patient = solo or getattr(args, "wait", False) or getattr(args, "queue_timeout", None)
     if override:
         print(f"[workbudget] WARNING --override: {OVERRIDE_WARNING}", file=sys.stderr, flush=True)
     key = None if override else join_key(cmd, timeout)
     with tx(db):
-        ident = ticket(
-            db, args.kind or kind, owner, 1 if args.blocking else 2, args.memory or mb, args.drives,
-            solo=solo, queue_timeout=queue_timeout,
-        )
+        ident = queue_job(db, policy, args)
         if override:
             # Publish the running ticket atomically. Other launchers still see
             # its resource use, and normal completion and crash recovery apply.
@@ -188,32 +251,42 @@ def foreground(db, policy, args):
     finished = None
     rc = 1
     try:
-        slot = OVERRIDE if override else wait(db, ident, policy)
+        patience = None if patient else advice.Patience(db, ident, policy, policy.patience)
+        slot = OVERRIDE if override else wait(db, ident, policy, on_blocked=patience)
         if slot == SHARED:
             print("[workbudget] identical concurrent verification passed", file=sys.stderr)
             rc = 0
             return rc
-        if override:
-            mask = policy.spare_mask or policy.masks[-1]
-            label = "override"
-        else:
-            mask = policy.mask(slot)
-            label = f"slot {slot}"
+        mask, threads = policy.mask(slot), policy.threads(slot)
+        place = "override" if override else f"slot {slot}"
         if solo:
             print("[workbudget] solo: Windows manages memory. Paging may slow the PC.",
                   file=sys.stderr, flush=True)
         print(
-            f"[workbudget] {label}, {args.kind or kind}, {mask.bit_count()} threads",
+            f"[workbudget] {place}, {args.kind or classify(cmd)[0]}, {threads} threads",
             file=sys.stderr,
             flush=True,
         )
         with confine(mask) as job:
+            job.on_sample = partial(report_usage, db, ident)
             try:
-                rc = run(cmd, mask.bit_count(), timeout, job=job)
+                rc = run(cmd, threads, timeout, job=job)
             finally:
                 finished = job.finished or timestamp()
                 metrics = usage(job.handle)
         return rc
+    except Deferred as exc:
+        rc = DEFERRED_EXIT
+        row = db.execute("SELECT * FROM tickets WHERE id=?", (ident,)).fetchone()
+        kept = explain_not_started(db, ident, policy, exc, rc)
+        keep_place(db, row["command_key"], row["owner"], row["created"], kept)
+        record_unstarted(db, ident, rc, "deferred")
+        return rc
+    except QueueTimeout as exc:
+        rc = TIMEOUT_EXIT
+        explain_not_started(db, ident, policy, exc, rc)
+        record_unstarted(db, ident, rc, "timeout")
+        raise
     except KeyboardInterrupt:
         rc = 130
         raise
@@ -238,7 +311,7 @@ def named(db, policy, name, tasks, ident, seq, token=None):
             or row["born"] != birth(row["pid"])
             or row["owner"] != name
             or row["started"] is None
-            or row["priority"] != 3
+            or row["priority"] != BACKGROUND_PRIORITY
         ):
             return 2
         db.execute(
@@ -247,15 +320,16 @@ def named(db, policy, name, tasks, ident, seq, token=None):
     metrics = (0, 0, 0, 0)
     rc = 1
     try:
-        if name not in tasks or row["slot"] >= len(policy.masks):
-            raise ValueError("Task or slot configuration changed after admission")
+        if name not in tasks:
+            raise ValueError("Task configuration changed after admission")
         task = tasks[name]
         if task.solo != bool(row["solo"]):
             raise ValueError("Task solo setting changed after admission")
-        mask = policy.masks[row["slot"]]
+        mask = policy.mask(row["slot"])
         with cancellation(token) as event, confine(mask, True, cancel=event) as job:
+            job.on_sample = partial(report_usage, db, ident)
             try:
-                rc = run(task.command, mask.bit_count(), 2700, job=job, cwd=task.cwd)
+                rc = run(task.command, policy.threads(row["slot"]), 2700, job=job, cwd=task.cwd)
             finally:
                 metrics = usage(job.handle)
         return rc

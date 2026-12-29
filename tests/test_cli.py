@@ -22,7 +22,7 @@ class Commands(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="budget tests ")))
         self.env = dict(os.environ, WORKBUDGET_HOME=str(self.home))
         self.env.pop("WORKBUDGET_ACTIVE", None)
-        self.settings = "[limits]\nreserve_mib=0\nslots=1\nthreads=1\n"
+        self.settings = '[limits]\nreserve_mib=0\nslots=1\nthreads=1\ncpu="pinned"\n'
         self.config = self.home / "config.toml"
         self.config.write_text(self.settings, encoding="utf8")
 
@@ -162,7 +162,8 @@ raise SystemExit(cli.main())
             self.assertIn("Queue timeout", result.stderr)
             self.assertIn("all slots occupied", result.stderr)
             self.assertFalse(result.stdout)
-            self.assertFalse(self.history())
+            self.assertIn("Option 1", result.stderr)
+            self.assertEqual(self.history(), [("build", 125, 0)])
             self.assertEqual([r[0] for r in db.execute("SELECT id FROM tickets")], [blocker])
         self.assertNotEqual(self.cli("run", "--queue-timeout", "0", "x", "bad").returncode, 0)
 

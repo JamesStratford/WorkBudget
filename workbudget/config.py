@@ -6,7 +6,8 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-from .windows import affinity, command_line, partitions, physical_mib
+from .queue import BACKGROUND, OVERRIDE
+from .windows import affinity, command_line, partitions, physical_mib, shared_pool
 
 
 @dataclass(frozen=True)
@@ -16,11 +17,23 @@ class Policy:
     exclusive: tuple[str, ...]
     spare_mask: int = 0
     queue_timeout: int = 900
+    patience: int = 120  # Longest predicted wait before a launcher reports back instead.
+    max_bypass: int = 2
+    background_mask: int = 0
+    workers: int = 0  # Threads a job is told to use when slots share processors.
 
     def mask(self, slot):
+        if slot == BACKGROUND:
+            return self.background_mask or self.masks[-1]
+        if slot == OVERRIDE:
+            return self.spare_mask or self.masks[-1]
         if slot == len(self.masks) and self.spare_mask:
             return self.spare_mask
         return self.masks[slot]
+
+    def threads(self, slot):
+        usable = self.mask(slot).bit_count()
+        return min(self.workers, usable) if self.workers else usable
 
 
 @dataclass(frozen=True)
@@ -81,20 +94,36 @@ def load(root):
     raw = tomllib.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
     table(raw, "limits tasks")
     limits = raw.get("limits", {})
-    table(limits, "slots threads spare_threads reserve_mib exclusive queue_timeout")
+    table(limits, "slots threads spare_threads reserve_mib exclusive queue_timeout patience max_bypass "
+          "cpu desktop_threads")
     allowed = affinity()
-    masks = partitions(
-        allowed,
-        number(limits.get("slots", 2), "slots", 1, 64),
-        number(limits.get("threads", 4), "threads", 1, 64),
-    )
+    slots = number(limits.get("slots", 2), "slots", 1, 64)
+    sharing = limits.get("cpu", "shared")
+    if sharing not in ("shared", "pinned"):
+        raise ValueError('cpu must be "shared" or "pinned"')
+    workers = 0
+    if sharing == "shared":
+        desktop = number(limits.get("desktop_threads", 2), "desktop_threads", 0, 64)
+        masks = [shared_pool(allowed, desktop)] * slots
+        default = max(1, allowed.bit_count() // 2)
+        workers = number(limits.get("threads", default), "threads", 1, 64)
+    else:
+        masks = partitions(allowed, slots, number(limits.get("threads", 4), "threads", 1, 64))
     reserve = number(limits.get("reserve_mib", min(6144, physical_mib() // 4)), "reserve_mib", 0)
     extra = number(limits.get("spare_threads", 0), "spare_threads", 0, 2)
-    unused = allowed & ~sum(masks)
+    unused = allowed & ~sum(masks) if sharing == "pinned" else masks[0]
     spare = partitions(unused, 1, extra)[0] if extra and unused else 0
+    if spare and sharing == "shared":
+        spare = masks[0]
     exclusive = tuple(names(limits.get("exclusive", ["blender", "index"])))
     timeout = number(limits.get("queue_timeout", Policy.queue_timeout), "queue_timeout")
-    policy = Policy(masks, reserve, exclusive, spare, timeout)
+    policy = Policy(
+        masks, reserve, exclusive, spare, timeout,
+        patience=number(limits.get("patience", Policy.patience), "patience", 0),
+        max_bypass=number(limits.get("max_bypass", Policy.max_bypass), "max_bypass", 0),
+        background_mask=allowed,  # Idle priority already yields to everything else.
+        workers=workers,
+    )
     tasks = {}
     entries = raw.get("tasks", {})
     if not isinstance(entries, dict):

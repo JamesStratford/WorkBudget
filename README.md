@@ -35,28 +35,50 @@ All WorkBudget options go **before the owner**. Arguments after it belong to the
 
 | Setting | Behaviour |
 | --- | --- |
-| CPU | By default two slots each get up to four logical CPUs. The launcher reduces these counts to fit its available affinity mask. |
-| Memory | Keep a quarter of physical RAM free up to 6,144 MiB. Count new reservations for 30 seconds. Each admission decision refreshes waiting estimates from the last five positive peak measurements for successful jobs of each kind, keeping the requested memory as a minimum. |
-| Load | Defer new jobs at 92% CPU utilisation and named background tasks at 80%. After 90 seconds a lone foreground job can use half the usual reserve if CPU is below 80%. |
-| Order | Urgent jobs (`--blocking`) precede ordinary jobs, followed by background tasks. Waiting jobs gain priority every two minutes. Smaller jobs can pass a blocked request unless a solo job is waiting for slots to empty. |
+| CPU | Two slots share all but two logical CPUs, which stay free for the desktop. Each job is told to use half the machine's logical CPUs and can use idle ones up to the shared pool. Set `cpu = "pinned"` for separate four-thread slots. |
+| Memory | Keep a quarter of physical RAM free up to 6,144 MiB, or half that for a lone foreground job. Hold each running job's unused reservation until it ends. |
+| Load | Defer new jobs at 92% CPU utilisation and named background tasks at 80%. |
+| Order | Urgent jobs (`--blocking`) precede ordinary jobs, followed by background tasks. Waiting jobs gain priority every two minutes. Smaller jobs can pass a job that is short of memory twice. After that WorkBudget holds room for it, provided that running jobs will free enough. Change the count with `max_bypass`. |
 | Disk | Jobs declaring overlapping `--drives` wait for one another. For example, `CD` reserves C and D. |
+| GPU | One GPU job runs at a time. WorkBudget recognises Blender, Unreal Editor without `-nullrhi`, and FFmpeg with NVENC. Pass `--gpu` for others. It does not measure video memory. |
+| Background | Named tasks have a separate lane at idle priority. They run one at a time and never take a foreground slot. |
 | Runtime | The default limit is 2,700 seconds of execution. Set `--timeout SECONDS` from 1 to 4,294,967. Queue time is separate. |
-| Queue | Wait up to 900 seconds for admission. Set `--queue-timeout SECONDS` for one run or `queue_timeout` under `[limits]` for the profile. Both take positive integers. |
-| Exit | Child exit code on completion, 1 for an impossible estimate, 125 on queue timeout, 124 on execution timeout, 127 for a missing executable, 130 on a handled interrupt. |
+| Queue | Return exit code 75 with advice if the forecast wait exceeds 120 seconds (`patience`). With `--wait`, `--queue-timeout SECONDS` or `--solo`, stay queued for up to 900 seconds (`queue_timeout`). |
+| Exit | Child exit code on completion, 75 if deferred, 1 for an impossible estimate, 125 on queue timeout, 124 on execution timeout, 127 for a missing executable, 130 on a handled interrupt. |
 
-`--memory` is an estimate in MiB. The defaults are 1,536 for builds and tests, 4,096 for Blender and 2,048 for FFmpeg and ShaderCompiler. `--kind` groups similar jobs for peak estimates and exclusivity. The observed contribution is capped at 8,192 MiB. RAM and drive reservations are cooperative. They cannot evict processes or throttle unrelated applications.
+WorkBudget samples the physical memory each job uses. It reserves the highest peak from the last ten runs of the same command in the same repository, including its worktrees. Folder paths in arguments are ignored, so a new output folder does not lose that history. For a new command it uses `--memory` if given, otherwise the typical peak of commands with the same label, and at least 1,536 MiB for builds and tests, 4,096 for Blender or 2,048 for FFmpeg and ShaderCompiler. A measurement takes precedence over a lower `--memory`. `--kind` groups jobs for exclusivity. Named tasks learn from their kind. RAM and drive reservations are cooperative. They cannot evict processes or throttle unrelated applications.
 
 The `tests` workload includes `pytest`, `python -m pytest`, `python -m unittest`, `uv run pytest`, `vstest.console`, `dotnet test`, `go test`, `cargo test` and `npm test`. Python options such as `-X utf8` and `-W error` can precede `-m`. For other wrappers or unusual options, set `--kind tests` explicitly.
 
-On a machine with unused logical CPUs, set `spare_threads = 1` or `2` under `[limits]` to allow one extra slot. It defaults to off. Only foreground `build` and `tests` jobs requesting at most 2,048 MiB with no drive reservation can expand the queue. The launcher must observe CPU below 50% for ten seconds. All running jobs must be past their first 30 seconds, and available memory must cover the reserve, the job estimate and another 2,048 MiB. Exclusivity still applies. These checks govern admission. Jobs already running keep their slots if load increases.
+To run a third small job when the machine is quiet, set `spare_threads = 1` or `2` under `[limits]` to allow one extra slot. It defaults to off. Only foreground `build` and `tests` jobs requesting at most 2,048 MiB with no drive reservation can expand the queue. The launcher must observe CPU below 50% for ten seconds. All running jobs must be past their first 30 seconds, and available memory must cover the reserve, the job estimate and another 2,048 MiB. Exclusivity still applies. These checks govern admission. Jobs already running keep their slots if load increases.
 
-Jobs run below normal priority. The launcher sets `OMP_NUM_THREADS` and `DOTNET_PROCESSOR_COUNT` to the slot width and disables .NET compiler sharing and MSBuild node reuse for the child. Nested foreground calls share the outer slot. Each launcher stops its command tree before recording results, including on timeout.
+Jobs run below normal priority. The launcher sets `OMP_NUM_THREADS` and `DOTNET_PROCESSOR_COUNT` to the thread count and disables .NET compiler sharing and MSBuild node reuse for the child. Nested foreground calls share the outer slot. Each launcher stops its command tree before recording results, including on timeout.
 
 If the queue database remains locked after bounded retries, the launcher warns on stderr and preserves the command's exit code. It saves the result, timing and measurements in a temporary `.workbudget-<ticket>.json` file in the profile. The next admission recovers foreground history. The dispatcher recovers named results, including on restart. WorkBudget deletes the file after the database transaction commits. If the profile also rejects file writes, history may be incomplete.
 
+### When a job cannot start yet
+
+A blocked job forecasts its start from how long the running commands usually take. A short wait stays in the queue. For a longer one, `run` exits with code 75 within a few seconds. The command did not run, and stderr says why and what to do next:
+
+```text
+[workbudget] NOT STARTED (exit 75). Your command did not run and changed nothing.
+[workbudget] Blocked by: all slots occupied.
+[workbudget] Memory: needs 2100 MiB (measured on earlier runs) and leaves 6144 MiB for Windows. 15200 MiB is free, 900 MiB of it held for running jobs.
+[workbudget] Running: api, dotnet test Api.Tests, for 2 min, about 6 min left.
+[workbudget] Running: web, npm run build, for 40s, about 5 min left.
+[workbudget] Expected start: in about 5 min.
+[workbudget] Option 1: Do lighter work (reading, editing, git) and run the same command again in 5 min. Your place is kept for 10 min.
+[workbudget] Option 2: If nothing else is left to do, run it as a background task with --wait.
+[workbudget] Option 3: Run something smaller now, such as one project or one test class.
+```
+
+Running the same command again with the same owner resumes its original place in the queue. If programs outside the queue hold the memory, WorkBudget says that waiting will not help.
+
+Use `workbudget check OWNER COMMAND [ARGS...]` for the same answer without queueing or running anything. It exits 0 if the command could start now and 75 otherwise. Set `patience` under `[limits]` to change how long a forecast wait is acceptable.
+
 ### When memory is tight
 
-WorkBudget rejects a job if its effective estimate plus the smallest applicable reserve exceeds physical RAM. Foreground jobs use half the configured reserve for this check. Background tasks use the full reserve. A request that could fit later waits up to the queue limit. Check `workbudget status` for elapsed wait and the limit. An expired command never starts.
+WorkBudget rejects a job if its effective estimate plus the smallest applicable reserve exceeds physical RAM. Foreground jobs use half the configured reserve for this check. Background tasks use the full reserve. Check `workbudget status` for elapsed wait and the limit. An expired command never starts.
 
 To let Windows handle memory for one job, add `--solo` before the owner.
 
@@ -64,7 +86,7 @@ To let Windows handle memory for one job, add `--solo` before the owner.
 workbudget run --solo --queue-timeout 1800 --memory 40960 art blender -b scene.blend -f 1
 ```
 
-When the solo job reaches the front, WorkBudget lets running jobs finish and stops filling slots behind it. It then skips the memory check and runs the command alone in one normal CPU slot. New jobs in that profile wait, including those eligible for a spare slot, unless explicitly overridden. CPU pressure checks, process priority, and execution limits still apply. Use the flag on the outermost command. Upgrade all launchers sharing a profile before using this mode.
+When the solo job reaches the front, WorkBudget lets running jobs finish and stops filling slots behind it. It then skips the memory check and runs the command alone. New jobs in that profile wait, including those eligible for a spare slot, unless explicitly overridden. CPU pressure checks, process priority, and execution limits still apply. Use the flag on the outermost command. Upgrade all launchers sharing a profile before using this mode.
 
 Windows may page to disk, slow down, or fail an allocation. Other programs and independent profiles can still use RAM. WorkBudget never switches to solo mode automatically.
 
@@ -76,7 +98,7 @@ Windows may page to disk, slow down, or fail an allocation. Other programs and i
 workbudget run --override urgent dotnet test
 ```
 
-This starts a foreground job immediately, even alongside a solo job. It skips queue ordering, occupied slots, pressure checks, drive locks and workload exclusivity. It can cause paging or allocation failures. The job keeps its below-normal priority, CPU affinity, execution timeout and process cleanup. It uses the configured spare CPU mask when available, otherwise the last normal slot's CPUs. Other jobs keep running. Status marks the job as `override` and ordinary admissions count its resource use. Use either `--solo` or `--override` on the outer command.
+This starts a foreground job immediately, even alongside a solo job. It skips queue ordering, occupied slots, pressure checks, drive locks and workload exclusivity. It can cause paging or allocation failures. The job keeps its below-normal priority, CPU affinity, execution timeout and process cleanup. Other jobs keep running. Status marks the job as `override` and ordinary admissions count its resource use. Use either `--solo` or `--override` on the outer command.
 
 ## Configure the shared profile
 
@@ -87,13 +109,15 @@ To customise the scheduler, copy [config.example.toml](config.example.toml) to `
 ```toml
 [limits]
 slots = 2
-threads = 4
+threads = 8           # Thread count each job is told to use.
+desktop_threads = 2   # Logical CPUs that foreground jobs never use.
 reserve_mib = 4096
+patience = 120
 queue_timeout = 900
 exclusive = ["index", "render", "blender"]
 ```
 
-`workbudget status` shows the active profile, CPU use, available memory, reservations, queue and recent completions. Active slots show execution time and queue wait separately. History keeps the last 500 runs. Peak memory is job commit, and I/O counts include cached files and pipes. Use short, non-sensitive owner labels. The database records labels, timings, process identities, resource estimates and counts. It does not store command lines or captured output.
+`workbudget status` shows the active profile, CPU use, available memory, reservations, queue and recent completions. Active slots show execution time and queue wait separately. History keeps the last 5,000 runs, deferrals and timeouts, with the last reason each job waited. The peak shown is job commit, which can exceed the physical memory used for estimates. I/O counts include cached files and pipes. Use short, non-sensitive owner labels. The database records labels, timings, process identities, resource estimates and counts. It stores a short command label, such as `dotnet test Api.Tests`, and a hash of the full command. The label is the program and up to two words before the first option. It does not store option values, full command lines or captured output.
 
 ## Coalesce background work
 
@@ -132,7 +156,9 @@ workbudget drain
 
 Add a rule like this to your project's agent instructions and use the same profile for every tool.
 
-> Run one heavy job per session through `workbudget run OWNER COMMAND [ARGS...]`. Use a branch or session name as OWNER. Wait in a background shell and check the exit code. Keep searches and small checks outside the queue. Inspect `workbudget status` before repeating work.
+> Run one heavy job per session through `workbudget run OWNER COMMAND [ARGS...]`. Use a branch or session name as OWNER. Run it in a background shell and check the exit code. Keep searches and small checks outside the queue.
+>
+> Exit code 75 means the command did not run. Read the advice on stderr and choose: do lighter work and run the same command again at the suggested time, run something smaller, or use `--wait` if nothing else is left to do. Do not retry in a loop.
 >
 > Use normal scheduling by default. You may decide to add `--override` before OWNER for an immediate start if the cost of waiting outweighs the risk of disrupting other agents' work and reducing workstation capacity. Check status first. Use `--solo` when a large job can wait to run alone.
 
