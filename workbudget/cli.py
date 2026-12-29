@@ -92,9 +92,11 @@ def _main():
                     if not db.execute("DELETE FROM inbox WHERE name=?", (args.name,)).rowcount:
                         raise ValueError("No pending task with that name")
                     db.execute("DELETE FROM attempts WHERE owner=?", (args.name,))
+                    db.execute("DELETE FROM dependencies WHERE task=?", (args.name,))
+                    # A resubmitted prerequisite starts counting from one again.
                     db.execute(
-                        "DELETE FROM dependencies WHERE task=? OR prerequisite=?",
-                        (args.name, args.name),
+                        "UPDATE dependencies SET required=1 WHERE prerequisite=? AND required>0",
+                        (args.name,),
                     )
                     db.execute("DELETE FROM stats WHERE k=?", ("waiting:" + args.name,))
                 return 0

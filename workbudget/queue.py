@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from .windows import available, birth, busy, system
 
 NOW = time.time
+SHARED = -1
 
 
 def connect(root):
@@ -33,15 +34,32 @@ def connect(root):
     CREATE TABLE IF NOT EXISTS dependencies(
       task TEXT, prerequisite TEXT, required INTEGER, PRIMARY KEY(task, prerequisite));
     CREATE TABLE IF NOT EXISTS attempts(
-      id INTEGER PRIMARY KEY, owner TEXT UNIQUE, seq INTEGER, kind TEXT, created REAL, started REAL);
+      id INTEGER PRIMARY KEY, owner TEXT UNIQUE, seq INTEGER, kind TEXT, created REAL, started REAL,
+      detected REAL);
     CREATE TABLE IF NOT EXISTS tickets(
       id INTEGER PRIMARY KEY AUTOINCREMENT, pid INTEGER, born INTEGER, kind TEXT, owner TEXT,
       priority INTEGER, mb INTEGER, drive TEXT, created REAL, started REAL, slot INTEGER);
+    CREATE TABLE IF NOT EXISTS checks(
+      id INTEGER PRIMARY KEY, digest TEXT, passed INTEGER DEFAULT 0);
+    CREATE TRIGGER IF NOT EXISTS release_check AFTER DELETE ON tickets
+      BEGIN DELETE FROM checks WHERE id=OLD.id; END;
     CREATE TABLE IF NOT EXISTS history(
       id INTEGER PRIMARY KEY, kind TEXT, owner TEXT, wait REAL, duration REAL, rc INTEGER,
-      peak INTEGER, cpu REAL, reads INTEGER, writes INTEGER, ended REAL);
+      peak INTEGER, cpu REAL, reads INTEGER, writes INTEGER, ended REAL,
+      estimated INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS stats(k TEXT PRIMARY KEY,v NUMERIC);
     """)
+    # Two terminals can upgrade the same profile simultaneously. Recheck once
+    # the writer lock is held, without locking already upgraded readers.
+    for table, column, definition in (
+        ("attempts", "detected", "REAL"),
+        ("history", "estimated", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        query = f"SELECT 1 FROM pragma_table_info('{table}') WHERE name=?"
+        if not db.execute(query, (column,)).fetchone():
+            with tx(db):
+                if not db.execute(query, (column,)).fetchone():
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
     return db
 
 
@@ -68,6 +86,9 @@ def put(db, key, value):
 def reap(db):
     for r in db.execute("SELECT id,pid,born FROM tickets").fetchall():
         if birth(r["pid"]) not in (-1, r["born"]):
+            db.execute(
+                "UPDATE attempts SET detected=? WHERE id=? AND detected IS NULL", (NOW(), r["id"])
+            )
             db.execute("DELETE FROM tickets WHERE id=?", (r["id"],))
 
 
@@ -86,6 +107,19 @@ def ticket(db, kind, owner, priority, mb, drive, pid=None, *, created=None):
         VALUES(?,?,?,?,?,?,?,?)""",
         (pid, born, kind, owner[:80], priority, mb, drive, NOW() if created is None else created),
     ).lastrowid
+
+
+def register_check(db, key, ident):
+    db.execute("INSERT INTO checks(id,digest) VALUES(?,?)", (ident, key))
+
+
+def ticket_snapshot(db):
+    rows = db.execute(
+        """SELECT t.*,c.digest,c.passed FROM tickets t
+           LEFT JOIN checks c USING(id) ORDER BY t.id"""
+    ).fetchall()
+    running_keys = {r["digest"] for r in rows if r["started"] is not None and r["digest"]}
+    return rows, running_keys
 
 
 def fits(row, running, free, cpu, now, policy):
@@ -118,12 +152,17 @@ def admit(db, ident, cpu, policy):
 def admit_one(db, candidates, cpu, policy):
     """Claim at most one candidate in the caller's admission transaction."""
     now = NOW()
-    rows = list(db.execute("SELECT * FROM tickets ORDER BY id"))
-    running = [r for r in rows if r["started"]]
-    waiting = [r for r in rows if not r["started"] and r["slot"] is None]
+    rows, running_keys = ticket_snapshot(db)
+    running = [r for r in rows if r["started"] is not None]
+    waiting = [r for r in rows if r["started"] is None and r["slot"] is None]
     missing = candidates.difference(r["id"] for r in waiting)
     if missing:
         raise ProcessLookupError(next(iter(missing)))
+    # Elect the first eligible request under the admission lock. Only a running
+    # match can delay another ticket, regardless of their registration order.
+    for r in waiting:
+        if r["id"] in candidates and r["passed"]:
+            return r["id"], SHARED, ""
     free = available()
     reason = ""
     for r in sorted(
@@ -134,6 +173,10 @@ def admit_one(db, candidates, cpu, policy):
             x["id"],
         ),
     ):
+        if r["passed"] or r["digest"] in running_keys:
+            if r["id"] in candidates:
+                return None, None, "concurrent verification"
+            continue
         why = fits(r, running, free, cpu, now, policy)
         if why:
             if r["id"] in candidates and not reason:
@@ -168,18 +211,37 @@ def wait(db, ident, policy):
 
 def complete(db, ident, rc, metrics=(0, 0, 0, 0)):
     with tx(db):
+        if rc == 0:
+            # Publish only to checks already registered when execution finished.
+            # A follower has no start time and cannot pass on an inherited result.
+            db.execute(
+                """UPDATE checks SET passed=1
+                   WHERE id IN (SELECT id FROM tickets WHERE started IS NULL)
+                   AND digest=(
+                     SELECT digest FROM checks JOIN tickets USING(id)
+                     WHERE id=? AND started IS NOT NULL)""",
+                (ident,),
+            )
         record_completion(db, ident, rc, metrics)
 
 
-def record_completion(db, ident, rc, metrics, *, named=False):
+def record_completion(db, ident, rc, metrics, *, named=False, recovered=False):
     """Record history and release the ticket inside the caller's transaction."""
     # A concurrent launcher may already have reaped a crashed task's ticket.
     source = "attempts" if named else "tickets"
+    ended = NOW()
+    if named:
+        attempt = db.execute("SELECT detected FROM attempts WHERE id=?", (ident,)).fetchone()
+        if not attempt:
+            return False
+        if attempt["detected"] is not None:
+            ended = attempt["detected"]
+            recovered = True
     recorded = db.execute(
-        f"""INSERT INTO history(kind,owner,wait,duration,rc,peak,cpu,reads,writes,ended)
-           SELECT kind,owner,started-created,?-started,?,?,?,?,?,? FROM {source}
+        f"""INSERT INTO history(kind,owner,wait,duration,rc,peak,cpu,reads,writes,ended,estimated)
+           SELECT kind,owner,started-created,?-started,?,?,?,?,?,?,? FROM {source}
            WHERE id=? AND started IS NOT NULL""",
-        (NOW(), rc, *metrics, NOW(), ident),
+        (ended, rc, *metrics, ended, recovered, ident),
     ).rowcount
     if named:
         db.execute("DELETE FROM attempts WHERE id=?", (ident,))
@@ -194,7 +256,7 @@ def status(db, policy):
     # Release the snapshot before writing to a potentially blocked terminal.
     with tx(db, write=False):
         merged = int(stat(db, "merged"))
-        tickets = db.execute("SELECT * FROM tickets").fetchall()
+        tickets, running_keys = ticket_snapshot(db)
         inbox = db.execute("SELECT * FROM inbox ORDER BY first LIMIT 20").fetchall()
         history = db.execute("SELECT * FROM history ORDER BY id DESC LIMIT 8").fetchall()
     print(
@@ -205,7 +267,7 @@ def status(db, policy):
         if birth(r["pid"]) not in (-1, r["born"]):
             continue
         label = f"slot {r['slot']}" if r["started"] else "waiting"
-        if r["slot"] == -1:
+        if r["started"] is None and (r["passed"] or r["digest"] in running_keys):
             label = "joining verification"
         if not r["started"]:
             label += " (" + str(r["mb"]) + " MiB requested)"
@@ -217,7 +279,8 @@ def status(db, policy):
         )
     print("Recent work          wait/s run/s exit peak/MiB cpu/s read/MiB write/MiB")
     for r in history:
+        duration = ("~" if r["estimated"] else "") + f"{r['duration']:.0f}"
         print(
-            f"{r['kind']:20} {r['wait']:5.0f} {r['duration']:5.0f} {r['rc']:4} "
+            f"{r['kind']:20} {r['wait']:5.0f} {duration:>5} {r['rc']:4} "
             f"{r['peak']:8} {r['cpu']:5.1f} {r['reads']:8} {r['writes']:8}"
         )

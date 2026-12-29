@@ -86,12 +86,14 @@ workbudget drain
 
 - `enqueue` records a known name and returns. It never starts a process from a command stored in SQLite.
 - `drain` runs one dispatcher in the calling terminal until the inbox is empty. Run it from a separate terminal or a trusted hook after submitting work. A second dispatcher exits if one already owns the queue.
+- If you remove a task from the configuration, `drain` processes the remaining configured work and leaves the unknown request pending. It exits with code 1 and lists the missing names. Restore the configuration or use `workbudget forget NAME` for each obsolete request.
 - If a task is waiting for memory, a drive or an exclusive workload, the dispatcher can run another eligible task first.
 - Requests before admission share a run. A new request during execution schedules another pass. Delay and cooldown are in seconds. `after = ["refresh"]` waits for pending refresh work without submitting it.
 - If you request both `refresh` and a dependent task again during a refresh, the dependent task waits for the second refresh. Later refresh requests alone do not keep postponing the dependent task.
 - Tasks run at idle priority with stdin closed. Failures retry after 30 seconds with exponential backoff up to 30 minutes. Stop with Ctrl+C. Resume pending requests with `drain`, or use `workbudget forget refresh` with the worker stopped.
 - If the dispatcher exits while a task is still running, you can restart `drain`. The running task records its own result, and the replacement dispatcher skips that task until it finishes. `forget` rejects requests while the dispatcher or the named task is running.
 - Use repeatable tasks. A crash of the task process between execution and acknowledgement can cause a repeat. If both the task launcher and dispatcher exit before recording a result, the next dispatcher records exit code 1 and schedules a retry with backoff. Foreground commands have no automatic retries.
+- In `status`, a `~` before the runtime marks an estimate. WorkBudget uses the first recorded time that a launcher detected the dead process. If the first detection happens during recovery, the estimate can include time spent offline.
 
 ## Use with Claude Code, Codex or other agents
 
@@ -104,6 +106,8 @@ No agent hooks, model credentials or network services are required. Only wrapped
 ### Optional concurrent verification sharing
 
 When **only a pass/fail result matters**, simultaneous read-only `dotnet test` invocations can share a successful run. Set `WORKBUDGET_CHECK_KEY` for that invocation to a 64-character lowercase SHA-256 digest covering all immutable verification inputs. The launcher also compares the working directory, executable, arguments, timeout and environment by digest. It never reuses a completed historical run. A failed or interrupted predecessor leaves its follower to run independently.
+
+Matching requests compete for admission using their own priority and resource estimates. Once one starts, the others wait for its result. If it fails or its launcher disappears, the remaining requests compete for admission again.
 
 Leave this unset for mutable checkouts, separate reports, coverage files or commands with side effects. WorkBudget cannot validate the completeness of a fingerprint.
 

@@ -80,15 +80,15 @@ class Budget(unittest.TestCase):
 
     def test_safe_join(self):
         a = self.new()
-        runner.join_check(self.db, "same", a)
+        queue.register_check(self.db, "same", a)
         b = self.new()
-        joined, older = runner.join_check(self.db, "same", b)
-        self.assertFalse(joined())
-        self.assertEqual(len(older), 1)
-        self.admit(a)
-        self.db.execute("UPDATE checks SET passed=1 WHERE id=?", (a,))
+        queue.register_check(self.db, "same", b)
+        self.assertEqual(self.admit(a), (0, ""))
+        self.assertIsNone(self.admit(b)[0])
         queue.complete(self.db, a, 0)
-        self.assertTrue(joined())
+        self.assertEqual(self.admit(b)[0], queue.SHARED)
+        queue.complete(self.db, b, 0)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM history").fetchone()[0], 1)
         with patch.dict(os.environ, WORKBUDGET_CHECK_KEY="a" * 64):
             self.assertFalse(runner.join_key(["dotnet", "build"], 10))
             key = runner.join_key(["dotnet", "test", "A"], 10)
@@ -96,28 +96,48 @@ class Budget(unittest.TestCase):
             self.assertNotEqual(key, runner.join_key(["dotnet", "test", "B"], 10))
             self.assertNotEqual(key, runner.join_key(["dotnet", "test", "A"], 11))
 
+    def test_urgent_verification_can_overtake_blocked_match(self):
+        blocked = queue.ticket(self.db, "tests", "large", 2, 20000, "")
+        queue.register_check(self.db, "same", blocked)
+        urgent = self.new(priority=1)
+        queue.register_check(self.db, "same", urgent)
+        self.assertEqual(self.admit(urgent), (0, ""))
+        queue.complete(self.db, urgent, 0)
+        self.assertEqual(self.admit(blocked)[0], queue.SHARED)
+
+    def test_reverse_verification_registration_runs_only_once(self):
+        a, b = self.new(), self.new()
+        with closing(queue.connect(self.root)) as other:
+            queue.register_check(other, "same", b)
+            queue.register_check(self.db, "same", a)
+            self.assertEqual(self.admit(a), (0, ""))
+            self.assertIsNone(queue.admit(other, b, 0, self.policy)[0])
+            queue.complete(self.db, a, 0)
+            self.assertEqual(queue.admit(other, b, 0, self.policy)[0], queue.SHARED)
+
     def test_failed_check_cannot_be_shared(self):
         a = self.new()
-        runner.join_check(self.db, "same", a)
-        joined, _ = runner.join_check(self.db, "same", self.new())
+        queue.register_check(self.db, "same", a)
+        b = self.new()
+        queue.register_check(self.db, "same", b)
         self.admit(a)
+        self.assertIsNone(self.admit(b)[0])
         queue.complete(self.db, a, 1)
-        self.assertFalse(joined())
+        self.assertEqual(self.admit(b), (0, ""))
 
     def test_late_verification_cannot_join_a_follower(self):
         leader = self.new()
-        runner.join_check(self.db, "same", leader)
+        queue.register_check(self.db, "same", leader)
         self.admit(leader)
         follower = self.new()
-        joined, _ = runner.join_check(self.db, "same", follower)
-        self.db.execute("UPDATE checks SET passed=1 WHERE id=?", (leader,))
+        queue.register_check(self.db, "same", follower)
         queue.complete(self.db, leader, 0)
-        self.assertTrue(joined())
+        self.assertEqual(self.admit(follower)[0], queue.SHARED)
 
         # The follower hasn't collected its result yet, but execution is over.
         late = self.new()
-        _, older = runner.join_check(self.db, "same", late)
-        self.assertFalse(older)
+        queue.register_check(self.db, "same", late)
+        queue.complete(self.db, follower, 0)
         self.assertEqual(self.admit(late), (0, ""))
 
     def test_status_allows_writes_during_output(self):
@@ -187,6 +207,69 @@ class Budget(unittest.TestCase):
     def claim(self):
         with queue.tx(self.db):
             return worker.claim(self.db, self.policy, self.tasks, 0)
+
+    def test_legacy_dependency_progress_survives_a_fresh_burst(self):
+        # Older profiles have pending requests but no dependency records.
+        self.db.executemany(
+            "INSERT INTO inbox VALUES(?,?,?,?,0)",
+            [("post", 2, 100, 100), ("first", 4, 101, 101)],
+        )
+        ident, first, _ = self.claim()
+        self.assertEqual(first["name"], "first")
+        worker.enqueue(self.db, self.tasks, "first")
+        worker.finish(self.db, self.tasks, first, 0, ident=ident)
+        self.assertEqual(self.claim()[1]["name"], "post")
+
+    def test_recovery_uses_time_of_reaping_for_duration(self):
+        worker.enqueue(self.db, self.tasks, "first")
+        with patch.object(queue, "NOW", return_value=1000) as clock:
+            self.claim()
+            clock.return_value += 5
+            self.db.execute("UPDATE tickets SET born=born-1")
+            with queue.tx(self.db):
+                queue.reap(self.db)
+            clock.return_value += 86400
+            self.claim()
+        history = self.db.execute("SELECT duration,ended,rc,estimated FROM history").fetchone()
+        self.assertEqual(tuple(history), (5, 1005, 1, 1))
+
+    def test_upgrade_preserves_history_and_active_attempts(self):
+        profile = self.root / "old"
+        profile.mkdir()
+        with closing(sqlite3.connect(profile / "queue.db")) as old:
+            old.executescript("""
+                CREATE TABLE attempts(id INTEGER PRIMARY KEY, owner TEXT UNIQUE,
+                    seq INTEGER, kind TEXT, created REAL, started REAL);
+                INSERT INTO attempts VALUES(20,'first',2,'first',10,20);
+                CREATE TABLE history(id INTEGER PRIMARY KEY, kind TEXT, owner TEXT,
+                    wait REAL, duration REAL, rc INTEGER, peak INTEGER, cpu REAL,
+                    reads INTEGER, writes INTEGER, ended REAL);
+                INSERT INTO history VALUES(1,'tests','old',2,3,0,10,1,0,0,5);
+            """)
+        with closing(queue.connect(profile)) as db:
+            previous = db.execute("SELECT duration,estimated FROM history").fetchone()
+            self.assertEqual(tuple(previous), (3, 0))
+            attempt = db.execute("SELECT seq,detected FROM attempts").fetchone()
+            self.assertEqual(tuple(attempt), (2, None))
+
+    def test_dispatcher_interrupt_records_130_once(self):
+        worker.enqueue(self.db, self.tasks, "first")
+        with patch.object(queue, "busy", return_value=0), patch.object(
+            worker.sp, "call", side_effect=KeyboardInterrupt
+        ), self.assertRaises(KeyboardInterrupt):
+            worker.serve(self.db, self.policy, self.tasks)
+        self.claim()
+        self.assertEqual([r[0] for r in self.db.execute("SELECT rc FROM history")], [130])
+        self.assertEqual(self.db.execute("SELECT failures FROM inbox").fetchone()[0], 1)
+
+    def test_stale_verification_does_not_hold_followers(self):
+        a, b = self.new(), self.new()
+        queue.register_check(self.db, "same", a)
+        queue.register_check(self.db, "same", b)
+        self.admit(a)
+        self.assertIsNone(self.admit(b)[0])
+        self.db.execute("UPDATE tickets SET born=born-1 WHERE id=?", (a,))
+        self.assertEqual(self.admit(b), (0, ""))
 
     def test_repeated_downstream_request_waits_for_latest_prerequisite(self):
         with patch.object(worker.time, "time", return_value=10000) as clock:
