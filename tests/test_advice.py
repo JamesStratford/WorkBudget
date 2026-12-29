@@ -301,6 +301,7 @@ class Reporting(QueueCase):
         rc, text = self.run_job(action=runner.check)
         self.assertEqual(rc, runner.DEFERRED_EXIT)
         self.assertIn("all slots occupied", text)
+        self.assertNotIn("place is kept", text)
         self.assertEqual(before, list(self.db.iterdump()))
 
     def test_check_releases_the_database_before_printing(self):
