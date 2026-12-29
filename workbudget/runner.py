@@ -11,9 +11,9 @@ import sys
 import time
 from pathlib import Path
 
-from . import worker
+from . import results, worker
 from .queue import SHARED, complete, register_check, stat, ticket, tx, wait
-from .windows import birth, confine, execute, timestamp, usage
+from .windows import birth, cancellation, confine, execute, timestamp, usage
 
 
 def join_key(cmd, timeout):
@@ -21,14 +21,17 @@ def join_key(cmd, timeout):
     supplied = os.getenv("WORKBUDGET_CHECK_KEY", "")
     if not supplied or len(supplied) != 64 or any(c not in "0123456789abcdef" for c in supplied):
         return ""
-    if [Path(cmd[0]).stem.lower(), *cmd[1:2]] != ["dotnet", "test"]:
+    if Path(cmd[0]).name.casefold() not in ("dotnet", "dotnet.exe") or cmd[1:2] != ["test"]:
+        return ""
+    executable = shutil.which(cmd[0])
+    if executable and Path(executable).suffix.casefold() != ".exe":
         return ""
     data = [
         timeout,
         supplied,
         str(Path.cwd()),
         sys.executable,
-        shutil.which(cmd[0]),
+        executable,
         cmd,
         sorted(os.environ.items()),
     ]
@@ -39,7 +42,7 @@ def run(command, threads, timeout, *, job, cwd=None):
     env = dict(
         os.environ,
         WORKBUDGET_ACTIVE=str(threads),
-        UseSharedCompilation="false",
+        USESHAREDCOMPILATION="false",
         MSBUILDDISABLENODEREUSE="1",
         DOTNET_PROCESSOR_COUNT=str(threads),
         OMP_NUM_THREADS=str(threads),
@@ -56,28 +59,61 @@ def run(command, threads, timeout, *, job, cwd=None):
         return 127
 
 
+def tool_name(executable):
+    return re.sub(r"\.(exe|cmd|bat|com)$", "", Path(executable).name.casefold())
+
+
+def python_test(args):
+    options = iter(args)
+    for arg in options:
+        if arg in ("-X", "-W", "--check-hash-based-pycs"):
+            next(options, None)
+        elif arg.startswith("-m"):
+            return (arg[2:] or next(options, None)) in ("pytest", "unittest")
+        elif arg.startswith("-c") or arg in ("--", "-") or not arg.startswith("-"):
+            break
+    return False
+
+
+def unwrap_uv(args):
+    options = iter(args)
+    for arg in options:
+        if arg == "--":
+            return list(options)
+        if arg in ("--python", "-p", "--project", "--directory", "--with", "--group", "--extra"):
+            next(options, None)
+        elif not arg.startswith("-"):
+            return [arg, *options]
+        elif arg in ("-m", "--module"):
+            return ["python", "-m", *options]
+    return []
+
+
 def classify(cmd):
-    tool = re.sub(r"\.(exe|cmd|bat|com)$", "", Path(cmd[0]).name.casefold())
+    tool, args = tool_name(cmd[0]), cmd[1:]
+    if tool == "uv" and args[:1] == ["run"]:
+        inner = unwrap_uv(args[1:])
+        if inner:
+            tool, args = tool_name(inner[0]), inner[1:]
     if tool == "blender":
         return "blender", 4096
     if tool in ("ffmpeg", "shadercompiler"):
         return "bulk", 2048
     if tool in ("pytest", "py.test", "vstest.console"):
         return "tests", 1536
-    if re.fullmatch(r"py(?:thonw?)?(?:\d+(?:\.\d+)*)?", tool):
-        for index, arg in enumerate(cmd[1:], 1):
-            if arg == "-m":
-                if index + 1 < len(cmd) and cmd[index + 1] in ("pytest", "unittest"):
-                    return "tests", 1536
-                break
-            if arg in ("-c", "--", "-") or not arg.startswith("-"):
-                break
-    elif "test" in cmd[1:4]:
+    if re.fullmatch(r"py(?:thonw?)?(?:\d+(?:\.\d+)*)?", tool) and python_test(args):
+        return "tests", 1536
+    if tool in ("npm", "pnpm", "yarn", "bun") and args and args[0] in ("run", "run-script"):
+        args = args[1:]
+    if args[:1] == ["test"] and tool in (
+        "cargo", "go", "dotnet", "npm", "pnpm", "yarn", "bun", "deno", "mvn", "gradle",
+        "gradlew", "make",
+    ):
         return "tests", 1536
     return "build", 1536
 
 
-def account(db, record, *args, **kwargs):
+def account(db, ident, rc, metrics, *, finished=None, pending=None, tasks=None, started=None):
     """Retry transient writer contention without changing a finished command's result."""
     ended = time.time()
     try:
@@ -86,7 +122,12 @@ def account(db, record, *args, **kwargs):
             db.execute(f"PRAGMA busy_timeout={min(original, 1000)}")
             for attempt in range(3):
                 try:
-                    record(db, *args, ended=ended, **kwargs)
+                    if pending is None:
+                        complete(db, ident, rc, metrics, finished=finished, ended=ended)
+                    else:
+                        worker.finish(
+                            db, tasks, pending, rc, ident=ident, metrics=metrics, ended=ended
+                        )
                     return
                 except sqlite3.OperationalError as exc:
                     if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY or attempt == 2:
@@ -96,6 +137,21 @@ def account(db, record, *args, **kwargs):
             db.execute(f"PRAGMA busy_timeout={original}")
     except sqlite3.Error as exc:
         print(f"[workbudget] accounting failed: {exc}", file=sys.stderr)
+    try:
+        seq = delay = 0
+        if pending is None:
+            row = db.execute("SELECT started FROM tickets WHERE id=?", (ident,)).fetchone()
+            if not row or row["started"] is None:
+                return  # A cancelled waiter or a follower never ran a command.
+            started = row["started"]
+        else:
+            seq = pending["seq"]
+            task = tasks.get(pending["name"])
+            if task:
+                delay = max(task.cooldown, task.delay)
+        results.save(db, ident, started, seq, results.Result(rc, metrics, ended, delay))
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        print(f"[workbudget] could not save pending result: {exc}", file=sys.stderr)
 
 
 def foreground(db, policy, args):
@@ -120,7 +176,7 @@ def foreground(db, policy, args):
             print("[workbudget] identical concurrent verification passed", file=sys.stderr)
             rc = 0
             return rc
-        mask = policy.masks[slot]
+        mask = policy.mask(slot)
         print(
             f"[workbudget] slot {slot}, {args.kind or kind}, {mask.bit_count()} threads",
             file=sys.stderr,
@@ -137,10 +193,10 @@ def foreground(db, policy, args):
         rc = 130
         raise
     finally:
-        account(db, complete, ident, rc, metrics, finished=finished)
+        account(db, ident, rc, metrics, finished=finished)
 
 
-def named(db, policy, name, tasks, ident, seq):
+def named(db, policy, name, tasks, ident, seq, token=None):
     # A Windows venv can insert a redirector between the worker and this interpreter.
     # Check the registered process and creation time, then claim the ticket atomically.
     with tx(db):
@@ -166,9 +222,11 @@ def named(db, policy, name, tasks, ident, seq):
     metrics = (0, 0, 0, 0)
     rc = 1
     try:
+        if name not in tasks or row["slot"] >= len(policy.masks):
+            raise ValueError("Task or slot configuration changed after admission")
         task = tasks[name]
         mask = policy.masks[row["slot"]]
-        with confine(mask, True) as job:
+        with cancellation(token) as event, confine(mask, True, cancel=event) as job:
             try:
                 rc = run(task.command, mask.bit_count(), 2700, job=job, cwd=task.cwd)
             finally:
@@ -178,4 +236,4 @@ def named(db, policy, name, tasks, ident, seq):
         rc = 130
         raise
     finally:
-        account(db, worker.finish, tasks, pending, rc, ident=ident, metrics=metrics)
+        account(db, ident, rc, metrics, pending=pending, tasks=tasks, started=row["started"])

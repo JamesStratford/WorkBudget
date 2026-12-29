@@ -6,15 +6,25 @@ import sys
 import time
 from contextlib import contextmanager
 
+from . import results
 from .windows import available, birth, busy, system, timestamp
 
 NOW = time.time
 SHARED = -1
 
 
+class Connection(sqlite3.Connection):
+    """Keep deferred result files until the transaction that imported them commits."""
+
+    def __init__(self, path, **kwargs):
+        super().__init__(path, **kwargs)
+        self.root = path.parent
+        self.consumed = set()
+
+
 def connect(root):
     root.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(root / "queue.db", timeout=10, isolation_level=None)
+    db = sqlite3.connect(root / "queue.db", timeout=10, isolation_level=None, factory=Connection)
     db.row_factory = sqlite3.Row
 
     # Two terminals can open a brand-new profile simultaneously. Changing journal
@@ -49,6 +59,9 @@ def connect(root):
       peak INTEGER, cpu REAL, reads INTEGER, writes INTEGER, ended REAL,
       estimated INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS stats(k TEXT PRIMARY KEY,v NUMERIC);
+    CREATE INDEX IF NOT EXISTS waiting_kind ON tickets(kind) WHERE started IS NULL;
+    CREATE INDEX IF NOT EXISTS successful_peaks ON history(kind,ended DESC,id DESC)
+      WHERE rc=0 AND peak>0;
     """)
     # Two terminals can upgrade the same profile simultaneously. Recheck once
     # the writer lock is held, without locking already upgraded readers.
@@ -75,6 +88,14 @@ def tx(db, *, write=True):
     except BaseException:
         db.rollback()
         raise
+    else:
+        for path in db.consumed:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                print(f"[workbudget] result cleanup failed: {exc}", file=sys.stderr)
+    finally:
+        db.consumed.clear()
 
 
 def stat(db, key):
@@ -87,8 +108,13 @@ def put(db, key, value):
 
 
 def reap(db):
-    for r in db.execute("SELECT id,pid,born FROM tickets").fetchall():
+    for r in db.execute("SELECT id,pid,born,started,priority FROM tickets").fetchall():
         if birth(r["pid"]) not in (-1, r["born"]):
+            if r["priority"] != 3 and r["started"] is not None:
+                result = results.read(db, r)
+                if result:
+                    record_completion(db, r["id"], result.rc, result.metrics, ended=result.ended)
+                    continue
             db.execute(
                 "UPDATE attempts SET detected=? WHERE id=? AND detected IS NULL", (NOW(), r["id"])
             )
@@ -97,7 +123,7 @@ def reap(db):
 
 def peak_estimate(db, kind):
     peaks = db.execute(
-        """SELECT peak FROM history WHERE kind=? AND rc=0
+        """SELECT peak FROM history WHERE kind=? AND rc=0 AND peak>0
            ORDER BY ended DESC,id DESC LIMIT 5""",
         (kind,),
     )
@@ -133,9 +159,19 @@ def ticket_snapshot(db):
     return rows, running_keys
 
 
-def fits(row, running, free, cpu, now, policy):
+def fits(row, running, free, cpu, now, policy, *, quiet=False):
     if len(running) >= len(policy.masks):
-        return "all slots occupied"
+        # Only expand under sustained headroom. Keep the extra reservation
+        # separate from the usual startup and memory pressure thresholds.
+        if (
+            not policy.spare_mask or len(running) > len(policy.masks)
+            or row["priority"] > 2 or row["kind"] not in ("build", "tests")
+            or row["drive"] or row["mb"] > 2048
+            or not quiet or cpu >= 50 or any(now - r["started"] < 30 for r in running)
+        ):
+            return "all slots occupied"
+        if free < policy.reserve_mib + 2048 + row["mb"]:
+            return "memory reserve"
     if cpu >= 92 or (row["priority"] >= 3 and cpu >= 80):
         return "CPU pressure"
     # Current free memory already excludes resident allocations. Reserve startup peaks too.
@@ -153,14 +189,14 @@ def fits(row, running, free, cpu, now, policy):
     return ""
 
 
-def admit(db, ident, cpu, policy):
+def admit(db, ident, cpu, policy, *, quiet=False):
     with tx(db):
         reap(db)
-        _, slot, why = admit_one(db, {ident}, cpu, policy)
+        _, slot, why = admit_one(db, {ident}, cpu, policy, quiet=quiet)
         return slot, why
 
 
-def admit_one(db, candidates, cpu, policy):
+def admit_one(db, candidates, cpu, policy, *, quiet=False):
     """Claim at most one candidate in the caller's admission transaction."""
     now = NOW()
     # Refresh every contender before ranking. A ticket from an older profile
@@ -198,7 +234,9 @@ def admit_one(db, candidates, cpu, policy):
             if r["id"] in candidates:
                 return None, None, "concurrent verification"
             continue
-        why = fits(r, running, free, cpu, now, policy)
+        # Only the polling launcher can attest to its sustained load sample.
+        # Older clients can still claim ordinary slots during a rolling upgrade.
+        why = fits(r, running, free, cpu, now, policy, quiet=quiet and r["id"] in candidates)
         if why:
             if r["id"] in candidates and not reason:
                 reason = why
@@ -206,9 +244,8 @@ def admit_one(db, candidates, cpu, policy):
         ident = r["id"]
         if ident not in candidates:
             return None, None, reason or "earlier eligible job"
-        slot = next(
-            i for i in range(len(policy.masks)) if not any(x["slot"] == i for x in running)
-        )
+        slots = len(policy.masks) + bool(policy.spare_mask)
+        slot = next(i for i in range(slots) if not any(x["slot"] == i for x in running))
         db.execute("UPDATE tickets SET started=?,slot=? WHERE id=?", (now, slot, ident))
         return ident, slot, ""
     return None, None, reason
@@ -217,11 +254,18 @@ def admit_one(db, candidates, cpu, policy):
 def wait(db, ident, policy):
     last = ""
     prev = system()
+    low_since = None
     time.sleep(0.35)
     while True:
         cpu = busy(prev)
         prev = system()
-        slot, why = admit(db, ident, cpu, policy)
+        now = time.monotonic()
+        if cpu >= 50:
+            low_since = None
+        elif low_since is None:
+            low_since = now
+        quiet = low_since is not None and now - low_since >= 10
+        slot, why = admit(db, ident, cpu, policy, quiet=quiet)
         if slot is not None:
             return slot
         if why != last:
@@ -259,7 +303,7 @@ def record_completion(db, ident, rc, metrics, *, named=False, recovered=False, e
         attempt = db.execute("SELECT detected FROM attempts WHERE id=?", (ident,)).fetchone()
         if not attempt:
             return False
-        if attempt["detected"] is not None:
+        if recovered and attempt["detected"] is not None:
             ended = attempt["detected"]
             recovered = True
     recorded = db.execute(
@@ -284,19 +328,23 @@ def status(db, policy):
         tickets, running_keys = ticket_snapshot(db)
         inbox = db.execute("SELECT * FROM inbox ORDER BY first LIMIT 20").fetchall()
         history = db.execute("SELECT * FROM history ORDER BY id DESC LIMIT 8").fetchall()
+    spare = f"   spare threads {policy.spare_mask.bit_count()}" if policy.spare_mask else ""
     print(
         f"CPU {busy(prev)}%   available {available()} MiB   reserve {policy.reserve_mib} MiB   "
-        f"slots {len(policy.masks)}   threads/slot {policy.masks[0].bit_count()}   merged {merged}"
+        f"slots {len(policy.masks)}   threads/slot {policy.masks[0].bit_count()}{spare}   merged {merged}"
     )
     for r in tickets:
         if birth(r["pid"]) not in (-1, r["born"]):
             continue
-        label = f"slot {r['slot']}" if r["started"] else "waiting"
+        label = f"slot {r['slot']}" if r["started"] is not None else "waiting"
         if r["started"] is None and (r["passed"] or r["digest"] in running_keys):
             label = "joining verification"
-        if not r["started"]:
+        if r["started"] is None:
             label += " (" + str(r["mb"]) + " MiB requested)"
-        print(label, r["owner"], r["kind"], r["pid"], str(int(NOW() - r["created"])) + "s")
+            elapsed = f"{int(NOW() - r['created'])}s"
+        else:
+            elapsed = f"run {int(NOW() - r['started'])}s wait {int(r['started'] - r['created'])}s"
+        print(label, r["owner"], r["kind"], r["pid"], elapsed)
     for r in inbox:
         print(
             "inbox", r["name"], "requests", r["seq"], "retry", r["failures"],

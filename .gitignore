@@ -2,6 +2,8 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 *.db*
+.workbudget-*.json
+.workbudget-*.tmp
 *.log
 .venv/
 .dev/

@@ -1,8 +1,10 @@
 """Windows process identity, host load and Job Object accounting (64-bit)."""
 
 import ctypes as C
+import math
 import subprocess
 import sys
+import time
 from contextlib import contextmanager
 from ctypes import wintypes as W
 from dataclasses import dataclass
@@ -20,10 +22,11 @@ K.SetProcessAffinityMask.argtypes = [W.HANDLE, C.c_size_t]
 K.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
 K.GetCurrentProcess.restype = W.HANDLE
 K.CreateJobObjectW.restype = W.HANDLE
+K.CreateEventW.argtypes = [W.LPVOID, W.BOOL, W.BOOL, W.LPCWSTR]
+K.CreateEventW.restype = W.HANDLE
+K.SetEvent.argtypes = [W.HANDLE]
 K.SetInformationJobObject.argtypes = [W.HANDLE, W.DWORD, C.c_void_p, W.DWORD]
-K.AssignProcessToJobObject.argtypes = [W.HANDLE, W.HANDLE]
 K.TerminateJobObject.argtypes = [W.HANDLE, W.UINT]
-K.ResumeThread.argtypes = [W.HANDLE]
 K.GetSystemTimePreciseAsFileTime.argtypes = [C.POINTER(C.c_uint64)]
 K.GetSystemTimePreciseAsFileTime.restype = None
 K.QueryInformationJobObject.argtypes = [W.HANDLE, W.DWORD, C.c_void_p, W.DWORD, C.c_void_p]
@@ -118,10 +121,36 @@ class Limits(C.Structure):
 class Job:
     handle: int
     finished: int | None = None
+    cancel: int | None = None
+
+    def check_cancelled(self):
+        if self.cancel and K.WaitForSingleObject(self.cancel, 0) == 0:
+            raise KeyboardInterrupt
 
 
 @contextmanager
-def confine(mask=None, background=False):
+def cancellation(token):
+    # The dispatcher and the task interpreter share a manual-reset event even
+    # when Python inserts a venv redirector. Closing it does not signal a crash.
+    if not token:
+        yield None
+        return
+    event = K.CreateEventW(None, True, False, "Local\\WorkBudget-" + token)
+    if not event:
+        raise C.WinError(C.get_last_error())
+    try:
+        yield event
+    finally:
+        K.CloseHandle(event)
+
+
+def cancel(event):
+    if not K.SetEvent(event):
+        raise C.WinError(C.get_last_error())
+
+
+@contextmanager
+def confine(mask=None, background=False, *, cancel=None):
     # Keep the launcher outside the job so it can terminate the entire command
     # tree before doing any potentially blocking accounting.
     job = K.CreateJobObjectW(None, None)
@@ -135,39 +164,103 @@ def confine(mask=None, background=False):
     try:
         if not K.SetInformationJobObject(job, 9, C.byref(limits), C.sizeof(limits)):
             raise C.WinError(C.get_last_error())
-        yield Job(job)
+        yield Job(job, cancel=cancel)
     finally:
         K.CloseHandle(job)
 
 
-def execute(job, cmd, env, cwd, timeout):
-    # Popen discards the primary thread handle. Retain it until the suspended
-    # child belongs to the job, before it has a chance to spawn descendants.
-    process, thread, _, _ = _winapi.CreateProcess(
-        None, subprocess.list2cmdline(cmd), None, None, False, 0x00000004,  # CREATE_SUSPENDED
-        env, str(cwd) if cwd is not None else None, subprocess.STARTUPINFO(),
-    )
-    assigned = False
+class StartupInfoEx(C.Structure):
+    _fields_ = [
+        ("cb", W.DWORD), ("reserved", W.LPWSTR), ("desktop", W.LPWSTR), ("title", W.LPWSTR),
+        ("position_size_and_flags", W.DWORD * 8), ("show", W.WORD), ("size", W.WORD),
+        ("reserved2", W.LPVOID), ("streams", W.HANDLE * 3), ("attributes", W.LPVOID),
+    ]
+
+
+class ProcessInfo(C.Structure):
+    _fields_ = [
+        ("hProcess", W.HANDLE), ("hThread", W.HANDLE), ("pid", W.DWORD), ("tid", W.DWORD),
+    ]
+
+
+K.InitializeProcThreadAttributeList.argtypes = [W.LPVOID, W.DWORD, W.DWORD, C.POINTER(C.c_size_t)]
+K.UpdateProcThreadAttribute.argtypes = [
+    W.LPVOID, W.DWORD, C.c_size_t, W.LPVOID, C.c_size_t, W.LPVOID, W.LPVOID,
+]
+K.DeleteProcThreadAttributeList.argtypes = [W.LPVOID]
+K.DeleteProcThreadAttributeList.restype = None
+K.CreateProcessW.argtypes = [
+    W.LPCWSTR, W.LPWSTR, W.LPVOID, W.LPVOID, W.BOOL, W.DWORD, W.LPVOID, W.LPCWSTR,
+    C.POINTER(StartupInfoEx), C.POINTER(ProcessInfo),
+]
+PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x2000D
+EXTENDED_STARTUPINFO_PRESENT = 0x80000
+CREATE_UNICODE_ENVIRONMENT = 0x400
+
+
+@contextmanager
+def startup_info(job):
+    # Assign the job inside CreateProcessW. Even a launcher killed immediately
+    # after creation cannot strand a suspended child outside the kill-on-close job.
+    size = C.c_size_t()
+    K.InitializeProcThreadAttributeList(None, 1, 0, C.byref(size))
+    attrs = C.create_string_buffer(size.value)
+    if not K.InitializeProcThreadAttributeList(attrs, 1, 0, C.byref(size)):
+        raise C.WinError(C.get_last_error())
     try:
-        assigned = K.AssignProcessToJobObject(job.handle, process)
-        if not assigned or K.ResumeThread(thread) == -1:
+        handle = W.HANDLE(job.handle)
+        if not K.UpdateProcThreadAttribute(
+            attrs, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, C.byref(handle), C.sizeof(handle), None, None
+        ):
             raise C.WinError(C.get_last_error())
-        if _winapi.WaitForSingleObject(process, timeout * 1000) == _winapi.WAIT_TIMEOUT:
-            raise subprocess.TimeoutExpired(cmd, timeout)
-        created, ended, kernel, user = (C.c_uint64() for _ in range(4))
-        if K.GetProcessTimes(process, created, ended, kernel, user):
-            job.finished = ended.value
-        return _winapi.GetExitCodeProcess(process)
+        yield StartupInfoEx(cb=C.sizeof(StartupInfoEx), attributes=C.addressof(attrs))
     finally:
-        try:
-            if assigned:
+        K.DeleteProcThreadAttributeList(attrs)
+
+
+def command_line(cmd):
+    line = subprocess.list2cmdline(cmd)
+    if "\0" in line or len(line.encode("utf-16-le", "surrogatepass")) > 32766 * 2:
+        raise ValueError("Windows commands must fit in 32766 UTF-16 units and contain no NUL")
+    return line
+
+
+def execute(job, cmd, env, cwd, timeout):
+    line = C.create_unicode_buffer(command_line(cmd))
+    variables = (f"{k}={env[k]}" for k in sorted(env, key=str.upper))
+    block = C.create_unicode_buffer("\0".join(variables) + "\0")
+    process = ProcessInfo()
+    try:
+        with startup_info(job) as info:
+            job.check_cancelled()
+            if not K.CreateProcessW(
+                None, line, None, None, False,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                block, str(cwd) if cwd is not None else None, C.byref(info), C.byref(process),
+            ):
+                raise C.WinError(C.get_last_error())
+        # Return to Python regularly to deliver Ctrl+C even if the child ignores it.
+        deadline = time.monotonic() + timeout
+        while True:
+            job.check_cancelled()
+            remaining = max(0, math.ceil((deadline - time.monotonic()) * 1000))
+            status = _winapi.WaitForSingleObject(process.hProcess, min(100, remaining))
+            if status != _winapi.WAIT_TIMEOUT:
+                break
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+        created, ended, kernel, user = (C.c_uint64() for _ in range(4))
+        if K.GetProcessTimes(process.hProcess, created, ended, kernel, user):
+            job.finished = ended.value
+        return _winapi.GetExitCodeProcess(process.hProcess)
+    finally:
+        if process.hProcess:
+            try:
                 if not K.TerminateJobObject(job.handle, 1):
                     raise C.WinError(C.get_last_error())
-            else:
-                _winapi.TerminateProcess(process, 1)
-        finally:
-            K.CloseHandle(thread)
-            K.CloseHandle(process)
+            finally:
+                K.CloseHandle(process.hThread)
+                K.CloseHandle(process.hProcess)
 
 
 def usage(job):

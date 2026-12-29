@@ -12,7 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from workbudget import config, queue, runner, windows, worker
+from workbudget import cli, config, queue, runner, windows, worker
 
 
 class Budget(unittest.TestCase):
@@ -129,6 +129,55 @@ class Budget(unittest.TestCase):
             self.assertNotEqual(key, runner.join_key(["dotnet", "test", "B"], 10))
             self.assertNotEqual(key, runner.join_key(["dotnet", "test", "A"], 11))
 
+    def test_classification_respects_command_boundaries(self):
+        for cmd in (
+            ["python", "-X", "utf8", "-W", "error", "-m", "unittest"],
+            ["py", "-3", "-W", "default", "-m", "pytest"],
+            ["python", "--check-hash-based-pycs", "always", "-m", "pytest"],
+            ["uv", "run", "pytest"], ["uv.exe", "run", "--python", "3.12", "python", "-m", "pytest"],
+            ["cargo", "test"], ["npm.cmd", "run", "test"], ["go", "test", "./..."],
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(runner.classify(cmd)[0], "tests")
+        for cmd in (
+            ["git", "checkout", "test"], ["echo", "test"], ["dotnet", "build", "test"],
+            ["python", "script.py", "-m", "pytest"], ["uv", "run", "echo", "test"],
+            ["python", "-cpass", "-m", "pytest"], ["npm", "install", "test"],
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(runner.classify(cmd)[0], "build")
+
+    def test_only_dotnet_executable_can_share_a_pass(self):
+        with patch.dict(os.environ, WORKBUDGET_CHECK_KEY="b" * 64):
+            self.assertTrue(runner.join_key(["DOTNET.EXE", "test"], 10))
+            self.assertFalse(runner.join_key(["dotnet.cmd", "test"], 10))
+            self.assertFalse(runner.join_key(["dotnet.other", "test"], 10))
+
+    def test_unknown_peaks_do_not_displace_real_measurements(self):
+        for peak in [3000, 0, 0, 0, 0, 0]:
+            ident = self.new()
+            self.assertEqual(self.admit(ident)[0], 0)
+            queue.complete(self.db, ident, 0, (peak, 0, 0, 0))
+        self.assertEqual(queue.peak_estimate(self.db, "tests"), 3000)
+
+    def test_admission_refresh_scales_with_waiters(self):
+        # Count SQLite instructions instead of depending on host load or wall time.
+        def cost(count):
+            with queue.tx(self.db):
+                self.db.execute("DELETE FROM tickets")
+                for i in range(count):
+                    ident = self.new(kind=f"job{i}")
+            steps = []
+            self.db.set_progress_handler(lambda: steps.append(1), 100)
+            try:
+                self.assertEqual(self.admit(ident)[1], "earlier eligible job")
+            finally:
+                self.db.set_progress_handler(None, 0)
+            return len(steps)
+
+        small = cost(100)
+        self.assertLess(cost(400), 7 * small)
+
     def test_urgent_verification_can_overtake_blocked_match(self):
         blocked = queue.ticket(self.db, "tests", "large", 2, 20000, "")
         queue.register_check(self.db, "same", blocked)
@@ -216,6 +265,40 @@ class Budget(unittest.TestCase):
     def test_sparse_affinity(self):
         self.assertEqual(windows.partitions(0b10101010, 2, 4), [10, 160])
         self.assertEqual(windows.partitions(4, 8, 4), [4])
+
+    def test_spare_capacity_requires_sustained_headroom_and_small_foreground_job(self):
+        policy = replace(self.policy, spare_mask=0x300)
+        with patch.object(queue, "NOW", return_value=2000) as clock:
+            a, b = self.new(), self.new()
+            self.admit(a)
+            self.admit(b)
+            c = self.new()
+            clock.return_value += 31
+            self.assertIsNone(queue.admit(self.db, c, 20, self.policy, quiet=True)[0])
+            self.assertIsNone(queue.admit(self.db, c, 20, policy)[0])
+            self.assertIsNone(queue.admit(self.db, c, 65, policy, quiet=True)[0])
+            self.free.return_value = 9000
+            self.assertIsNone(queue.admit(self.db, c, 20, policy, quiet=True)[0])
+            self.free.return_value = 16000
+            large = queue.ticket(self.db, "build", "large", 1, 4096, "")
+            background = self.new(priority=3)
+            for ident in (large, background):
+                self.assertIsNone(queue.admit(self.db, ident, 20, policy, quiet=True)[0])
+            self.assertEqual(queue.admit(self.db, c, 20, policy, quiet=True)[0], 2)
+            self.assertEqual(policy.mask(2), 0x300)
+            self.assertIsNone(queue.admit(self.db, self.new(), 10, policy, quiet=True)[0])
+
+    def test_spare_capacity_never_bypasses_startup_or_exclusivity(self):
+        policy = replace(self.policy, spare_mask=0x300, exclusive=("tests",))
+        with patch.object(queue, "NOW", return_value=2000) as clock:
+            a, b = self.new(), self.new("build")
+            self.admit(a)
+            self.admit(b)
+            other = self.new("build")
+            self.assertIsNone(queue.admit(self.db, other, 10, policy, quiet=True)[0])
+            clock.return_value += 31
+            self.assertIsNone(queue.admit(self.db, self.new(priority=1), 10, policy, quiet=True)[0])
+            self.assertEqual(queue.admit(self.db, other, 10, policy, quiet=True)[0], 2)
 
     def test_burst_and_inflight_request(self):
         def submit(_):
@@ -313,12 +396,140 @@ class Budget(unittest.TestCase):
     def test_dispatcher_interrupt_records_130_once(self):
         worker.enqueue(self.db, self.tasks, "first")
         with patch.object(queue, "busy", return_value=0), patch.object(
-            worker.sp, "call", side_effect=KeyboardInterrupt
+            worker, "run_launcher", side_effect=KeyboardInterrupt
         ), self.assertRaises(KeyboardInterrupt):
             worker.serve(self.db, self.policy, self.tasks)
         self.claim()
         self.assertEqual([r[0] for r in self.db.execute("SELECT rc FROM history")], [130])
         self.assertEqual(self.db.execute("SELECT failures FROM inbox").fetchone()[0], 1)
+
+    def test_unacknowledged_zero_exit_never_releases_dependents(self):
+        for name in ("first", "post"):
+            worker.enqueue(self.db, self.tasks, name)
+        with patch.object(worker, "run_launcher", return_value=0), patch.object(
+            queue, "busy", side_effect=[0, KeyboardInterrupt]
+        ), self.assertRaises(KeyboardInterrupt):
+            worker.serve(self.db, self.policy, self.tasks)
+        self.assertFalse(list(worker.ready(self.db, self.tasks)))
+        self.assertEqual(queue.stat(self.db, "done:first"), 0)
+        self.assertEqual(dict(self.db.execute("SELECT name,failures FROM inbox")),
+                         {"first": 1, "post": 0})
+        self.assertEqual([tuple(r) for r in self.db.execute("SELECT rc,estimated FROM history")],
+                         [(1, 1)])
+
+    def locked_completion(self, ident, rc=0):
+        # A writer grabs SQLite after launch and keeps it through all accounting retries.
+        self.db.execute("PRAGMA busy_timeout=5")
+        queue.put(self.db, "worker", os.getpid())
+        policy = replace(self.policy, masks=[windows.affinity()])
+        with closing(queue.connect(self.root)) as writer:
+            def run(*args, **kwargs):
+                writer.execute("BEGIN IMMEDIATE")
+                return rc
+
+            with patch.object(runner, "run", run), patch.object(
+                runner, "usage", return_value=(3200, 1.25, 12, 4)
+            ):
+                return runner.named(self.db, policy, "first", self.tasks, ident, 1)
+
+    def test_busy_dispatcher_recovers_actual_result_and_end_time(self):
+        worker.enqueue(self.db, self.tasks, "first")
+
+        def launch(*args, **kwargs):
+            ident = self.db.execute("SELECT id FROM attempts").fetchone()[0]
+            value = self.locked_completion(ident)
+            self.before_reconcile = worker.time.time()
+            return value
+
+        with patch.object(worker, "run_launcher", launch), patch.object(
+            queue, "busy", side_effect=[0, KeyboardInterrupt]
+        ), self.assertRaises(KeyboardInterrupt):
+            worker.serve(self.db, self.policy, self.tasks)
+        result = self.db.execute("SELECT * FROM history").fetchone()
+        self.assertEqual(tuple(result[k] for k in ("rc", "peak", "cpu", "reads", "writes")),
+                         (0, 3200, 1.25, 12, 4))
+        self.assertLess(result["ended"], self.before_reconcile - 0.1)
+        self.assertEqual(queue.stat(self.db, "done:first"), result["ended"])
+        self.assertFalse(self.db.execute("SELECT 1 FROM inbox").fetchone())
+
+    def test_busy_completion_survives_reaping_restart_and_transaction_rollback(self):
+        worker.enqueue(self.db, self.tasks, "first")
+        ident, _, _ = self.claim()
+        worker.enqueue(self.db, self.tasks, "first")
+        worker.enqueue(self.db, self.tasks, "post")
+        self.assertEqual(self.locked_completion(ident), 0)
+        self.db.execute("UPDATE tickets SET born=born-1")
+        with queue.tx(self.db):
+            queue.reap(self.db)
+        with self.assertRaises(RuntimeError), queue.tx(self.db):
+            worker.recover(self.db)
+            raise RuntimeError("rollback")
+        with closing(queue.connect(self.root)) as replacement, queue.tx(replacement):
+            worker.recover(replacement)
+            worker.recover(replacement)
+        result = self.db.execute("SELECT rc,peak,estimated FROM history").fetchall()
+        self.assertEqual([tuple(r) for r in result], [(0, 3200, 0)])
+        self.assertEqual([(r["name"], r["seq"]) for r in worker.ready(self.db, self.tasks)],
+                         [("first", 2)])
+
+    def test_busy_failure_preserves_exit_and_backs_off_once(self):
+        worker.enqueue(self.db, self.tasks, "first")
+        ident, _, _ = self.claim()
+        self.assertEqual(self.locked_completion(ident, 27), 27)
+        self.db.execute("UPDATE tickets SET born=born-1")
+        self.assertIsNone(self.claim()[0])
+        self.assertIsNone(self.claim()[0])
+        self.assertEqual(self.db.execute("SELECT failures FROM inbox").fetchone()[0], 1)
+        self.assertEqual(tuple(self.db.execute("SELECT rc,peak FROM history").fetchone()),
+                         (27, 3200))
+
+    def test_invalid_or_stale_result_cannot_release_dependents(self):
+        for name in ("first", "post"):
+            worker.enqueue(self.db, self.tasks, name)
+        for contents in (b"\xff", b"[", b'[1, 0, 1, [0, [1,2,3,4], 123, 0]]'):
+            with self.subTest(data=contents):
+                self.db.execute("UPDATE inbox SET due=0")
+                ident, _, _ = self.claim()
+                self.db.execute("UPDATE tickets SET born=born-1")
+                path = self.root / f".workbudget-{ident}.json"
+                path.write_bytes(contents)
+                self.assertIsNone(self.claim()[0])
+                self.assertFalse(path.exists())
+                self.assertFalse(list(worker.ready(self.db, self.tasks)))
+        self.assertEqual([r[0] for r in self.db.execute("SELECT rc FROM history")], [1, 1, 1])
+
+    def test_redirector_exit_does_not_release_live_task(self):
+        worker.enqueue(self.db, self.tasks, "first")
+
+        def redirector(*args, **kwargs):
+            # Stand in for the still-live interpreter with another live process.
+            pid = os.getppid()
+            self.db.execute("UPDATE tickets SET pid=?,born=?", (pid, windows.birth(pid)))
+            return 0
+
+        with patch.object(worker, "run_launcher", redirector), patch.object(
+            queue, "busy", side_effect=[0, KeyboardInterrupt]
+        ), self.assertRaises(KeyboardInterrupt):
+            worker.serve(self.db, self.policy, self.tasks)
+        self.assertIsNone(self.claim()[0])
+        self.assertTrue(self.db.execute("SELECT 1 FROM tickets").fetchone())
+        self.assertFalse(self.db.execute("SELECT 1 FROM history").fetchone())
+        self.assertEqual(self.db.execute("SELECT failures FROM inbox").fetchone()[0], 0)
+
+    def test_forget_commits_success_recovered_for_removed_task(self):
+        worker.enqueue(self.db, self.tasks, "first")
+        ident, _, _ = self.claim()
+        self.assertEqual(self.locked_completion(ident), 0)
+        self.db.execute("UPDATE tickets SET born=born-1")
+        queue.put(self.db, "worker", 0)
+        with patch.dict(os.environ, WORKBUDGET_HOME=str(self.root)), patch.object(
+            sys, "argv", ["workbudget", "forget", "first"]
+        ):
+            os.environ.pop("WORKBUDGET_ACTIVE", None)
+            self.assertEqual(cli.main(), 0)
+        self.assertFalse(self.db.execute("SELECT 1 FROM inbox").fetchone())
+        self.assertEqual(tuple(self.db.execute("SELECT rc,peak FROM history").fetchone()), (0, 3200))
+        self.assertFalse(list(self.root.glob(".workbudget-*")))
 
     def test_stale_verification_does_not_hold_followers(self):
         a, b = self.new(), self.new()
@@ -358,7 +569,7 @@ class Budget(unittest.TestCase):
                     queue.reap(other)
                 return 17
 
-            with patch.object(worker.sp, "call", crash), patch.object(
+            with patch.object(worker, "run_launcher", crash), patch.object(
                 queue, "busy", side_effect=[0, KeyboardInterrupt]
             ), self.assertRaises(KeyboardInterrupt):
                 worker.serve(self.db, self.policy, self.tasks)
@@ -405,6 +616,22 @@ class Budget(unittest.TestCase):
             ident, first, why = self.claim()
             self.assertIsNotNone(ident, why)
             self.assertEqual(first["name"], "first")
+
+    def test_missing_profile_environment_is_actionable(self):
+        with patch.dict(os.environ):
+            os.environ.pop("WORKBUDGET_HOME", None)
+            os.environ.pop("LOCALAPPDATA", None)
+            with self.assertRaisesRegex(ValueError, "WORKBUDGET_HOME"):
+                config.home()
+
+    def test_task_rejects_unlaunchable_windows_strings(self):
+        for arg, cwd in (("x\\u0000y", "C:/"), ("x", "C:/x\\u0000y"), ("x" * 32767, "C:/")):
+            with self.subTest(length=len(arg), cwd=cwd), self.assertRaises(ValueError):
+                (self.root / "config.toml").write_text(
+                    f"""[tasks.demo]\ncommand=['C:/example.exe',"{arg}"]\ncwd="{cwd}" """,
+                    encoding="utf8",
+                )
+                config.load(self.root)
 
     def test_untrusted_or_invalid_config(self):
         with self.assertRaises(ValueError):

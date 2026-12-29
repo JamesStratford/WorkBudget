@@ -8,7 +8,7 @@ Wrap a command with `workbudget run`. The launcher waits for capacity, runs the 
 
 ## Quick start
 
-Use 64-bit CPython 3.11 or newer on Windows. From PowerShell, with Git installed, run
+Use 64-bit CPython 3.11 or newer on Windows 10 or later, or Windows Server 2016 or later. WorkBudget uses the [Windows job list attribute](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute) to put each command in its Job Object at creation. From PowerShell, with Git installed, run
 
 ```powershell
 git clone https://github.com/JamesStratford/WorkBudget.git
@@ -36,7 +36,7 @@ All WorkBudget options go **before the owner**. Arguments after it belong to the
 | Setting | Behaviour |
 | --- | --- |
 | CPU | By default two slots each get up to four logical CPUs. The launcher reduces these counts to fit its available affinity mask. |
-| Memory | Keep a quarter of physical RAM free up to 6,144 MiB. Count new reservations for 30 seconds. Each admission decision refreshes waiting estimates from the last five successful jobs of each kind, keeping the requested memory as a minimum. |
+| Memory | Keep a quarter of physical RAM free up to 6,144 MiB. Count new reservations for 30 seconds. Each admission decision refreshes waiting estimates from the last five positive peak measurements for successful jobs of each kind, keeping the requested memory as a minimum. |
 | Load | Defer new jobs at 92% CPU utilisation and named background tasks at 80%. After 90 seconds a lone foreground job can use half the usual reserve if CPU is below 80%. |
 | Order | Urgent jobs (`--blocking`) precede ordinary jobs, followed by background tasks. Waiting jobs gain priority every two minutes. An ineligible job does not block eligible work. |
 | Disk | Jobs declaring overlapping `--drives` wait for one another. For example, `CD` reserves C and D. |
@@ -45,11 +45,13 @@ All WorkBudget options go **before the owner**. Arguments after it belong to the
 
 `--memory` is an estimate in MiB. The defaults are 1,536 for builds and tests, 4,096 for Blender and 2,048 for FFmpeg and ShaderCompiler. `--kind` groups similar jobs for peak estimates and exclusivity. The observed contribution is capped at 8,192 MiB. RAM and drive reservations are cooperative. They cannot evict processes or throttle unrelated applications.
 
-The `tests` workload includes `pytest`, `python -m pytest`, `python -m unittest`, `vstest.console` and `dotnet test`. An explicit `--kind` overrides automatic classification.
+The `tests` workload includes `pytest`, `python -m pytest`, `python -m unittest`, `uv run pytest`, `vstest.console`, `dotnet test`, `go test`, `cargo test` and `npm test`. Python options such as `-X utf8` and `-W error` can precede `-m`. For other wrappers or unusual options, set `--kind tests` explicitly.
+
+On a machine with unused logical CPUs, set `spare_threads = 1` or `2` under `[limits]` to allow one extra slot. It defaults to off. Only foreground `build` and `tests` jobs requesting at most 2,048 MiB with no drive reservation can expand the queue. The launcher must observe CPU below 50% for ten seconds. All running jobs must be past their first 30 seconds, and available memory must cover the reserve, the job estimate and another 2,048 MiB. Exclusivity still applies. These checks govern admission. Jobs already running keep their slots if load increases.
 
 Jobs run below normal priority. The launcher sets `OMP_NUM_THREADS` and `DOTNET_PROCESSOR_COUNT` to the slot width and disables .NET compiler sharing and MSBuild node reuse for the child. Nested foreground calls share the outer slot. Each launcher stops its command tree before recording results, including on timeout.
 
-If the queue database remains locked after bounded retries, the foreground launcher warns on stderr and preserves the command's exit code. History may be incomplete. The next admission removes tickets left by exited launchers.
+If the queue database remains locked after bounded retries, the launcher warns on stderr and preserves the command's exit code. It saves the result, timing and measurements in a temporary `.workbudget-<ticket>.json` file in the profile. The next admission recovers foreground history. The dispatcher recovers named results, including on restart. WorkBudget deletes the file after the database transaction commits. If the profile also rejects file writes, history may be incomplete.
 
 ## Configure the shared profile
 
@@ -65,7 +67,7 @@ reserve_mib = 4096
 exclusive = ["index", "render", "blender"]
 ```
 
-`workbudget status` shows the active profile, CPU use, available memory, reservations, queue and recent completions. History keeps the last 500 runs. Peak memory is job commit, and I/O counts include cached files and pipes. Use short, non-sensitive owner labels. The database records labels, timings, process identities, resource estimates and counts. It does not store command lines or captured output.
+`workbudget status` shows the active profile, CPU use, available memory, reservations, queue and recent completions. Active slots show execution time and queue wait separately. History keeps the last 500 runs. Peak memory is job commit, and I/O counts include cached files and pipes. Use short, non-sensitive owner labels. The database records labels, timings, process identities, resource estimates and counts. It does not store command lines or captured output.
 
 ## Coalesce background work
 
@@ -96,7 +98,7 @@ workbudget drain
 - If you request both `refresh` and a dependent task again during a refresh, the dependent task waits for the second refresh. Later refresh requests alone do not keep postponing the dependent task.
 - Tasks run at idle priority with stdin closed. Failures retry after 30 seconds with exponential backoff up to 30 minutes. Stop with Ctrl+C. Resume pending requests with `drain`, or use `workbudget forget refresh` with the worker stopped.
 - If the dispatcher exits while a task is still running, you can restart `drain`. The running task records its own result, and the replacement dispatcher skips that task until it finishes. `forget` rejects requests while the dispatcher or the named task is running.
-- Use repeatable tasks. A crash of the task process between execution and acknowledgement can cause a repeat. If both the task launcher and dispatcher exit before recording a result, the next dispatcher records exit code 1 and schedules a retry with backoff. Foreground commands have no automatic retries.
+- Use repeatable tasks. A crash between execution and acknowledgement can cause a repeat. If the dispatcher has no recorded or saved result, even a zero launcher exit triggers a retry with backoff and leaves dependents blocked. WorkBudget records the nonzero launcher exit code if available, otherwise 1. Foreground commands have no automatic retries.
 - In `status`, a `~` before the runtime marks an estimate. WorkBudget uses the first recorded time that a launcher detected the dead process. If the first detection happens during recovery, the estimate can include time spent offline.
 
 ## Use with Claude Code, Codex or other agents

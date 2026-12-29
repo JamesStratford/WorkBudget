@@ -1,5 +1,6 @@
 """Exercise the CLI as a real Windows process, including when installed in a venv."""
 
+import ctypes
 import json
 import os
 import signal
@@ -63,6 +64,26 @@ class Commands(unittest.TestCase):
         )
         self.assertEqual(self.cli("enqueue", "unknown").returncode, 1)
 
+    def test_native_environment_override_and_unicode_streams(self):
+        # Windows native lookup reads the first spelling if the environment
+        # contains two case variants, even if Python reports the last value.
+        self.env["USESHAREDCOMPILATION"] = "true"
+        self.env["WORKBUDGET_SAMPLE"] = "東京🚀"
+        args = ["", 'a "quoted" value', "ends in \\", self.env["WORKBUDGET_SAMPLE"]]
+        code = """
+import ctypes, json, os, sys
+value = ctypes.create_unicode_buffer(64)
+ctypes.windll.kernel32.GetEnvironmentVariableW("UseSharedCompilation", value, 64)
+print(json.dumps([value.value, os.getenv("WORKBUDGET_SAMPLE"), input(), sys.argv[1:]]))
+"""
+        result = subprocess.run(
+            [sys.executable, "-m", "workbudget", "run", "--memory", "32", "env",
+             sys.executable, "-c", code, *args],
+            input="stdin\n", env=self.env, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), ["false", "東京🚀", "stdin", args])
+
     def test_windows_exit_code_keeps_high_bit(self):
         result = self.cli(
             "run",
@@ -118,6 +139,74 @@ raise SystemExit(cli.main())
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("4294967", result.stderr)
         self.assertFalse((self.home / "ran").exists())
+
+    def test_child_is_confined_at_first_instruction_after_creation(self):
+        # Inspect ownership at the first point Python could handle an interrupt.
+        observations = []
+        with windows.confine() as job:
+            def trace(frame, event, arg):
+                if frame.f_code is windows.execute.__code__ and event == "line" and not observations:
+                    process = frame.f_locals.get("process")
+                    handle = getattr(process, "hProcess", process)
+                    if handle:
+                        inside = ctypes.c_int()
+                        self.assertTrue(windows.K.IsProcessInJob(
+                            ctypes.c_void_p(handle), ctypes.c_void_p(job.handle), ctypes.byref(inside)
+                        ))
+                        observations.append(inside.value)
+                return trace
+
+            previous = sys.gettrace()
+            try:
+                sys.settrace(trace)
+                cmd = [sys.executable, "-c", "import time; time.sleep(0.2)"]
+                self.assertEqual(windows.execute(job, cmd, self.env, self.home, 5), 0)
+            finally:
+                sys.settrace(previous)
+        self.assertEqual(observations, [1])
+
+    def interrupt_during_command(self, *, named):
+        launcher = """
+import _thread, os, threading, time
+from pathlib import Path
+from workbudget import cli
+def interrupt():
+    while not (Path(os.environ['WORKBUDGET_HOME']) / 'ready').exists():
+        time.sleep(0.02)
+    _thread.interrupt_main()
+threading.Thread(target=interrupt, daemon=True).start()
+raise SystemExit(cli.main())
+"""
+        child = """
+import os, signal, time
+from pathlib import Path
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+root = Path(os.environ['WORKBUDGET_HOME'])
+(root / 'ready').touch()
+time.sleep(1.5)
+(root / 'late-write').touch()
+"""
+        if named:
+            self.add_task("interrupt", child)
+            self.assertEqual(self.cli("enqueue", "interrupt").returncode, 0)
+            args = ["drain"]
+        else:
+            args = ["run", "--memory", "32", "interrupt", sys.executable, "-c", child]
+        result = subprocess.run(
+            [sys.executable, "-c", launcher, *args],
+            env=self.env, capture_output=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertFalse((self.home / "late-write").exists())
+        self.assertEqual(self.history()[0][1], 130)
+
+    def test_launcher_interrupt_stops_unresponsive_command(self):
+        self.interrupt_during_command(named=False)
+
+    def test_dispatcher_interrupt_reaches_named_command(self):
+        self.interrupt_during_command(named=True)
+        with closing(sqlite3.connect(self.home / "queue.db")) as db:
+            self.assertEqual(db.execute("SELECT failures FROM inbox").fetchall(), [(1,)])
 
     def test_nested_timeout_releases_descendants_before_outer_exit(self):
         inner = (
@@ -220,6 +309,11 @@ finally:
         self.assertEqual(result.returncode, 7, result.stderr)
         self.assertIn("database is locked", result.stderr)
         self.assertIn("accounting", result.stderr)
+        with closing(queue.connect(self.home)) as db, queue.tx(db):
+            queue.reap(db)
+            queue.reap(db)
+        self.assertEqual([row[:2] for row in self.history()], [("build", 7)])
+        self.assertGreater(self.history()[0][2], 0)
 
     def test_two_terminals_share_one_slot(self):
         code = "import time;time.sleep(.4)"
