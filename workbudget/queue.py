@@ -30,6 +30,10 @@ def connect(root):
     db.executescript("""
     CREATE TABLE IF NOT EXISTS inbox(
       name TEXT PRIMARY KEY, seq INTEGER, first REAL, due REAL, failures INTEGER);
+    CREATE TABLE IF NOT EXISTS dependencies(
+      task TEXT, prerequisite TEXT, required INTEGER, PRIMARY KEY(task, prerequisite));
+    CREATE TABLE IF NOT EXISTS attempts(
+      id INTEGER PRIMARY KEY, owner TEXT UNIQUE, seq INTEGER, kind TEXT, created REAL, started REAL);
     CREATE TABLE IF NOT EXISTS tickets(
       id INTEGER PRIMARY KEY AUTOINCREMENT, pid INTEGER, born INTEGER, kind TEXT, owner TEXT,
       priority INTEGER, mb INTEGER, drive TEXT, created REAL, started REAL, slot INTEGER);
@@ -67,7 +71,7 @@ def reap(db):
             db.execute("DELETE FROM tickets WHERE id=?", (r["id"],))
 
 
-def ticket(db, kind, owner, priority, mb, drive, pid=None):
+def ticket(db, kind, owner, priority, mb, drive, pid=None, *, created=None):
     pid = pid or os.getpid()
     born = birth(pid)
     if born <= 0:
@@ -80,7 +84,7 @@ def ticket(db, kind, owner, priority, mb, drive, pid=None):
     return db.execute(
         """INSERT INTO tickets(pid,born,kind,owner,priority,mb,drive,created)
         VALUES(?,?,?,?,?,?,?,?)""",
-        (pid, born, kind, owner[:80], priority, mb, drive, NOW()),
+        (pid, born, kind, owner[:80], priority, mb, drive, NOW() if created is None else created),
     ).lastrowid
 
 
@@ -124,7 +128,11 @@ def admit_one(db, candidates, cpu, policy):
     reason = ""
     for r in sorted(
         waiting,
-        key=lambda x: (max(0, x["priority"] - int((now - x["created"]) / 120)), x["id"]),
+        key=lambda x: (
+            max(0, x["priority"] - int((now - x["created"]) / 120)),
+            x["created"],  # Reissued background tickets retain their original place.
+            x["id"],
+        ),
     ):
         why = fits(r, running, free, cpu, now, policy)
         if why:
@@ -163,16 +171,21 @@ def complete(db, ident, rc, metrics=(0, 0, 0, 0)):
         record_completion(db, ident, rc, metrics)
 
 
-def record_completion(db, ident, rc, metrics):
+def record_completion(db, ident, rc, metrics, *, named=False):
     """Record history and release the ticket inside the caller's transaction."""
-    db.execute(
-        """INSERT INTO history(kind,owner,wait,duration,rc,peak,cpu,reads,writes,ended)
-           SELECT kind,owner,started-created,?-started,?,?,?,?,?,? FROM tickets
+    # A concurrent launcher may already have reaped a crashed task's ticket.
+    source = "attempts" if named else "tickets"
+    recorded = db.execute(
+        f"""INSERT INTO history(kind,owner,wait,duration,rc,peak,cpu,reads,writes,ended)
+           SELECT kind,owner,started-created,?-started,?,?,?,?,?,? FROM {source}
            WHERE id=? AND started IS NOT NULL""",
         (NOW(), rc, *metrics, NOW(), ident),
-    )
+    ).rowcount
+    if named:
+        db.execute("DELETE FROM attempts WHERE id=?", (ident,))
     db.execute("DELETE FROM tickets WHERE id=?", (ident,))
     db.execute("DELETE FROM history WHERE id <= (SELECT max(id)-500 FROM history)")
+    return bool(recorded)
 
 
 def status(db, policy):
