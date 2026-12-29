@@ -84,6 +84,24 @@ class Commands(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(r"frontend-\u6771\u4eac", result.stdout)
 
+    def test_handled_interrupt_matches_history(self):
+        # Raise the same exception as Ctrl+C without signalling the test runner.
+        code = """
+from workbudget import cli, runner
+def interrupt(*args, **kwargs):
+    raise KeyboardInterrupt
+runner.run = interrupt
+raise SystemExit(cli.main())
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", code, "run", "--memory", "32", "test", sys.executable],
+            env=self.env,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(self.history()[0][1], 130)
+
     def test_oversized_timeout_is_rejected_before_launch(self):
         result = self.cli(
             "run",
@@ -196,6 +214,41 @@ print(result.returncode, windows.birth(pid))
                 self.assertEqual(worker.serve(db, policy, tasks), 0)
             order = db.execute("SELECT owner FROM history ORDER BY id").fetchall()
             self.assertEqual([r[0] for r in order], ["small", "large"])
+
+    def test_unconfigured_task_does_not_block_valid_work(self):
+        self.add_task("removed", "pass")
+        self.assertEqual(self.cli("enqueue", "removed").returncode, 0)
+        self.config.write_text(self.settings, encoding="utf8")
+        self.add_task("current", "pass")
+        self.assertEqual(self.cli("enqueue", "current").returncode, 0)
+        result = self.cli("drain")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("removed", result.stderr)
+        self.assertEqual([r[:2] for r in self.history()], [("current", 0)])
+        with closing(sqlite3.connect(self.home / "queue.db")) as db:
+            self.assertEqual(db.execute("SELECT name FROM inbox").fetchall(), [("removed",)])
+        self.assertEqual(self.cli("forget", "removed").returncode, 0)
+
+    def test_forget_and_resubmit_preserves_dependent_progress(self):
+        self.add_task("first", "pass")
+        self.add_task("post", "pass")
+        with self.config.open("a", encoding="utf8") as f:
+            f.write('after=["first"]\n')
+        policy, tasks = config.load(self.home)
+        with closing(queue.connect(self.home)) as db, patch.object(
+            queue, "available", return_value=4096
+        ):
+            for name in ("first", "first", "post"):
+                worker.enqueue(db, tasks, name)
+            self.assertEqual(self.cli("forget", "first").returncode, 0)
+            worker.enqueue(db, tasks, "first")
+            with queue.tx(db):
+                ident, row, _ = worker.claim(db, policy, tasks, 0)
+            self.assertEqual(row["name"], "first")
+            worker.enqueue(db, tasks, "first")
+            worker.finish(db, tasks, row, 0, ident=ident)
+            with queue.tx(db):
+                self.assertEqual(worker.claim(db, policy, tasks, 0)[1]["name"], "post")
 
     def test_restart_does_not_repeat_live_task(self):
         self.config.write_text(self.settings.replace("slots=1", "slots=2"), encoding="utf8")

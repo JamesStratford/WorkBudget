@@ -69,15 +69,18 @@ def retry(db, name, failures):
 
 def ready(db, tasks):
     rows = {r["name"]: r for r in db.execute("SELECT * FROM inbox ORDER BY first,rowid")}
-    unknown = set(rows) - tasks.keys()
-    if unknown:
-        raise ValueError("Unconfigured pending task: " + ", ".join(sorted(unknown)))
+    if rows and rows.keys().isdisjoint(tasks):
+        names = ", ".join(sorted(rows))
+        raise ValueError(
+            f"Unconfigured pending tasks: {names}. Restore their configuration "
+            "or remove each request with 'workbudget forget NAME'."
+        )
     satisfied = {
         (r["task"], r["prerequisite"])
         for r in db.execute("SELECT task,prerequisite FROM dependencies WHERE required=0")
     }
     for name, row in rows.items():
-        if row["due"] > time.time():
+        if name not in tasks or row["due"] > time.time():
             continue
         # A fresh burst after a successful prerequisite must not starve downstream work.
         if any(p in rows and (name, p) not in satisfied for p in tasks[name].after):
@@ -98,8 +101,19 @@ def claim(db, policy, tasks, cpu):
            WHERE NOT EXISTS (SELECT 1 FROM tickets t WHERE t.id=a.id)"""
     ).fetchall()
     for attempt in abandoned:
-        queue.record_completion(db, attempt["id"], 1, (0, 0, 0, 0), named=True)
+        queue.record_completion(db, attempt["id"], 1, (0, 0, 0, 0), named=True, recovered=True)
         retry(db, attempt["owner"], attempt["failures"])
+    # Old profiles and newly configured edges can lack a requirement. Capture
+    # the current generation once, preserving any progress already recorded.
+    pending = dict(db.execute("SELECT name,seq FROM inbox"))
+    db.executemany(
+        "INSERT OR IGNORE INTO dependencies(task,prerequisite,required) VALUES(?,?,?)",
+        (
+            (name, p, pending.get(p, 1))
+            for name in pending.keys() & tasks.keys()
+            for p in tasks[name].after
+        ),
+    )
     active = set()
     waiting = {}
     for r in db.execute("SELECT * FROM tickets WHERE priority=3"):
@@ -149,11 +163,19 @@ def serve(db, policy, tasks):
         other = int(stat(db, "worker"))
         if other and birth(other) in (-1, stat(db, "born")):
             return 0
-        if not db.execute("SELECT 1 FROM inbox").fetchone():
+        pending = {r[0] for r in db.execute("SELECT name FROM inbox")}
+        if not pending:
             return 0
         put(db, "worker", pid)
         put(db, "born", birth(pid))
     try:
+        unknown = pending - tasks.keys()
+        if unknown and pending & tasks.keys():
+            print(
+                "[workbudget] skipping unconfigured tasks: " + ", ".join(sorted(unknown)),
+                file=sys.stderr,
+                flush=True,
+            )
         last = ""
         prev = queue.system()
         time.sleep(0.35)
@@ -172,7 +194,15 @@ def serve(db, policy, tasks):
                 time.sleep(1)
                 continue
             name = row["name"]
-            rc = sp.call(launch("_task", name, str(ident), str(row["seq"])), stdin=sp.DEVNULL)
+            try:
+                rc = sp.call(launch("_task", name, str(ident), str(row["seq"])), stdin=sp.DEVNULL)
+            except KeyboardInterrupt:
+                # The child may have exited before it could record the interrupt.
+                finish(db, tasks, row, 130, ident=ident)
+                raise
+            except OSError:
+                finish(db, tasks, row, 1, ident=ident)
+                raise
             if rc:
                 # The child may have failed before it could acknowledge the request.
                 finish(db, tasks, row, rc, ident=ident)

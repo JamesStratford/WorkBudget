@@ -6,11 +6,10 @@ import os
 import shutil
 import subprocess as sp
 import sys
-import time
 from pathlib import Path
 
 from . import worker
-from .queue import complete, reap, stat, ticket, tx, wait
+from .queue import SHARED, complete, register_check, stat, ticket, tx, wait
 from .windows import birth, confine, usage
 
 
@@ -31,35 +30,6 @@ def join_key(cmd, timeout):
         sorted(os.environ.items()),
     ]
     return hashlib.sha256(json.dumps(data).encode()).hexdigest()
-
-
-def join_check(db, key, ident):
-    db.execute(
-        "CREATE TABLE IF NOT EXISTS checks(id INTEGER PRIMARY KEY, digest TEXT, passed INTEGER DEFAULT 0)"
-    )
-    with tx(db):
-        db.execute(
-            "DELETE FROM checks WHERE id < ? AND id NOT IN (SELECT id FROM tickets)",
-            (ident - 1000,),
-        )
-        db.execute("INSERT INTO checks(id,digest) VALUES(?,?)", (ident, key))
-        older = list(
-            db.execute(
-                """SELECT id FROM checks JOIN tickets USING(id)
-                   WHERE digest=? AND id<? AND passed=0 AND slot IS NOT -1""",
-                (key, ident),
-            )
-        )
-        if older:
-            db.execute("UPDATE tickets SET slot=-1 WHERE id=?", (ident,))
-
-    def joined():
-        for (prior,) in older:
-            if db.execute("SELECT 1 FROM checks WHERE id=? AND passed=1", (prior,)).fetchone():
-                return True
-        return False
-
-    return joined, older
 
 
 def run(command, threads, timeout, cwd=None, background=False):
@@ -101,28 +71,21 @@ def foreground(db, policy, args):
         confine()
         return run(cmd, int(os.environ["WORKBUDGET_ACTIVE"]), timeout)
     kind, mb = classify(cmd)
-    ident = ticket(
-        db, args.kind or kind, owner, 1 if args.blocking else 2, args.memory or mb, args.drives
-    )
+    key = join_key(cmd, timeout)
+    with tx(db):
+        ident = ticket(
+            db, args.kind or kind, owner, 1 if args.blocking else 2, args.memory or mb, args.drives
+        )
+        if key:
+            register_check(db, key, ident)
     job = None
     rc = 1
     try:
-        key = join_key(cmd, timeout)
-        if key:
-            joined, older = join_check(db, key, ident)
-            while any(
-                db.execute("SELECT 1 FROM tickets WHERE id=?", (i,)).fetchone() for (i,) in older
-            ):
-                with tx(db):
-                    reap(db)
-                time.sleep(0.5)
-            if joined():
-                print("[workbudget] identical concurrent verification passed", file=sys.stderr)
-                rc = 0
-                return rc
-            if older:
-                db.execute("UPDATE tickets SET slot=NULL WHERE id=?", (ident,))
         slot = wait(db, ident, policy)
+        if slot == SHARED:
+            print("[workbudget] identical concurrent verification passed", file=sys.stderr)
+            rc = 0
+            return rc
         mask = policy.masks[slot]
         job = confine(mask, False)
         print(
@@ -131,9 +94,10 @@ def foreground(db, policy, args):
             flush=True,
         )
         rc = run(cmd, mask.bit_count(), timeout)
-        if key and rc == 0:
-            db.execute("UPDATE checks SET passed=1 WHERE id=?", (ident,))
         return rc
+    except KeyboardInterrupt:
+        rc = 130
+        raise
     finally:
         complete(db, ident, rc, usage(job) if job else (0, 0, 0, 0))
 
@@ -169,6 +133,9 @@ def named(db, policy, name, tasks, ident, seq):
         job = confine(mask, True)
         rc = run(task.command, mask.bit_count(), 2700, cwd=task.cwd, background=True)
         return rc
+    except KeyboardInterrupt:
+        rc = 130
+        raise
     finally:
         metrics = usage(job) if job else (0, 0, 0, 0)
         worker.finish(db, tasks, pending, rc, ident=ident, metrics=metrics)
