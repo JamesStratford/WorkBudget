@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "workbudget"
+version = "0.1.0"
+description = "Coordinate local builds, tests and background jobs across Windows terminals and coding agents."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "James Stratford"}]
+classifiers = ["Operating System :: Microsoft :: Windows", "Programming Language :: Python :: 3"]
+
+[project.urls]
+Repository = "https://github.com/JamesStratford/WorkBudget"
+
+[project.scripts]
+workbudget = "workbudget.cli:main"
+
+[tool.setuptools]
+packages = ["workbudget"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

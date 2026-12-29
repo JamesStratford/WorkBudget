@@ -1,0 +1,18 @@
+# Copy to %LOCALAPPDATA%\WorkBudgetCLI\config.toml or WORKBUDGET_HOME.
+# Omit an option to keep its default.
+[limits]
+slots = 2
+threads = 4
+exclusive = ["blender", "index"]
+# reserve_mib = 4096
+
+# Uncomment only after adjusting paths to trusted local files.
+# [tasks.refresh]
+# command = ['C:\Tools\Python\python.exe', '-I', 'D:\Project\refresh.py']
+# cwd = 'D:\Project'
+# kind = "index"
+# drives = "D"
+# memory_mib = 1024
+# delay = 10
+# cooldown = 60
+# after = []

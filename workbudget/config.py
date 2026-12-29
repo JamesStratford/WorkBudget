@@ -1,0 +1,115 @@
+"""Load settings from one explicitly selected, trusted per-user directory."""
+
+import os
+import re
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+from .windows import affinity, partitions, physical_mib
+
+
+@dataclass(frozen=True)
+class Policy:
+    masks: list[int]
+    reserve_mib: int
+    exclusive: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Task:
+    command: list[str]
+    cwd: Path
+    kind: str
+    memory_mib: int
+    drives: str
+    cooldown: int
+    delay: int
+    after: list[str]
+
+
+def home():
+    override = os.getenv("WORKBUDGET_HOME")
+    path = Path(override) if override else Path(os.environ["LOCALAPPDATA"]) / "WorkBudgetCLI"
+    if not path.is_absolute():
+        raise ValueError("WORKBUDGET_HOME must be absolute")
+    return path.resolve()
+
+
+def number(value, name, low=1, high=2**31 - 1):
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError(f"{name} must be an integer from {low} to {high}")
+    return value
+
+
+def label(value):
+    if not isinstance(value, str) or not re.fullmatch("[a-z0-9][a-z0-9_-]{0,63}", value):
+        raise ValueError("Expected a lowercase name of up to 64 letters, digits, '-' or '_'")
+    return value
+
+
+def drives(value):
+    if not isinstance(value, str) or not re.fullmatch("[A-Za-z]*", value):
+        raise ValueError("Use drive letters without punctuation, e.g. CD")
+    return value.upper()
+
+
+def names(values):
+    if not isinstance(values, list):
+        raise ValueError("Expected an array of names")
+    return [label(v) for v in values]
+
+
+def table(data, allowed):
+    if not isinstance(data, dict) or set(data) - set(allowed.split()):
+        raise ValueError(f"Expected a table with only these keys: {allowed}")
+
+
+def load(root):
+    path = root / "config.toml"
+    raw = tomllib.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
+    table(raw, "limits tasks")
+    limits = raw.get("limits", {})
+    table(limits, "slots threads reserve_mib exclusive")
+    masks = partitions(
+        affinity(),
+        number(limits.get("slots", 2), "slots", 1, 64),
+        number(limits.get("threads", 4), "threads", 1, 64),
+    )
+    reserve = number(limits.get("reserve_mib", min(6144, physical_mib() // 4)), "reserve_mib", 0)
+    policy = Policy(masks, reserve, tuple(names(limits.get("exclusive", ["blender", "index"]))))
+    tasks = {}
+    entries = raw.get("tasks", {})
+    if not isinstance(entries, dict):
+        raise ValueError("Expected a tasks table")
+    for name, item in entries.items():
+        label(name)
+        table(item, "command cwd kind memory_mib drives cooldown delay after")
+        cmd = item.get("command")
+        cwd = item.get("cwd")
+        if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) for x in cmd):
+            raise ValueError(f"{name} needs a command array")
+        exe = Path(cmd[0])
+        if not exe.is_absolute() or exe.suffix.lower() != ".exe":
+            raise ValueError(f"{name} needs an absolute .exe path")
+        if not isinstance(cwd, str) or not Path(cwd).is_absolute():
+            raise ValueError(f"{name} needs an absolute cwd")
+        tasks[name] = Task(
+            cmd,
+            Path(cwd),
+            label(item.get("kind", name)),
+            number(item.get("memory_mib", 768), "memory_mib"),
+            drives(item.get("drives", "")),
+            number(item.get("cooldown", 0), "cooldown", 0),
+            number(item.get("delay", 10), "delay", 0),
+            names(item.get("after", [])),
+        )
+    remaining = set(tasks)
+    while remaining:
+        ready = {
+            n for n in remaining if all(p in tasks and p not in remaining for p in tasks[n].after)
+        }
+        if not ready:
+            raise ValueError("Unknown or cyclic task dependency: " + ", ".join(sorted(remaining)))
+        remaining -= ready
+    return policy, tasks

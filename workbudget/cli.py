@@ -1,0 +1,86 @@
+"""Command line for the local, per-user queue."""
+
+import argparse
+import os
+import sqlite3
+import sys
+import time
+from contextlib import closing
+
+from . import config, queue, runner, worker
+
+
+def parser():
+    cli = argparse.ArgumentParser(prog="workbudget", description=__doc__)
+    commands = cli.add_subparsers(required=True, dest="action")
+    run = commands.add_parser("run", help="wait for capacity and run a command")
+    run.add_argument("--kind", help="workload name for exclusivity and memory estimates")
+    run.add_argument("--memory", type=int, help="estimated peak memory in MiB")
+    run.add_argument("--drives", default="", help="drive letters to reserve, e.g. CD")
+    run.add_argument("--blocking", action="store_true", help="prioritise an urgent job")
+    run.add_argument("--timeout", type=int, default=2700, help="execution limit in seconds")
+    run.add_argument("owner", help="label shown in status")
+    run.add_argument("command", nargs=argparse.REMAINDER, help="executable and arguments")
+    status = commands.add_parser("status", help="show capacity, queue and recent work")
+    status.add_argument("--watch", action="store_true", help="refresh every five seconds")
+    enqueue = commands.add_parser("enqueue", help="queue a named task from config.toml")
+    enqueue.add_argument("name")
+    commands.add_parser("drain", help="process named tasks until the inbox is empty")
+    cancel = commands.add_parser(
+        "forget", help="remove a pending named task while the worker is idle"
+    )
+    cancel.add_argument("name")
+    return cli
+
+
+def main():
+    try:
+        if len(sys.argv) == 4 and sys.argv[1] == "_task":
+            root = config.home()
+            policy, tasks = config.load(root)
+            name = sys.argv[2]
+            with closing(queue.connect(root)) as db:
+                return runner.named(db, policy, name, tasks[name], int(sys.argv[3]))
+        cli = parser()
+        args = cli.parse_args()
+        if args.action == "run":
+            if not args.command:
+                cli.error("run requires a command after the owner")
+            if args.kind is not None:
+                config.label(args.kind)
+            if args.memory is not None:
+                config.number(args.memory, "memory")
+            config.number(args.timeout, "timeout")
+            args.drives = config.drives(args.drives)
+        root = config.home()
+        policy, tasks = config.load(root)
+        with closing(queue.connect(root)) as db:
+            if args.action == "run":
+                return runner.foreground(db, policy, args)
+            if args.action == "status":
+                print(f"Queue: {root}")
+                while True:
+                    queue.status(db, policy)
+                    if not args.watch:
+                        return 0
+                    time.sleep(5)
+            if args.action == "enqueue":
+                worker.enqueue(db, tasks, args.name)
+                print(f"Queued {args.name}. Run 'workbudget drain' to process pending tasks.")
+                return 0
+            if os.getenv("WORKBUDGET_ACTIVE"):
+                raise ValueError("Cannot manage the worker from inside a scheduled job")
+            if args.action == "forget":
+                with queue.tx(db):
+                    pid = int(queue.stat(db, "worker"))
+                    if pid and queue.birth(pid) in (-1, queue.stat(db, "born")):
+                        raise ValueError("Stop the worker before removing tasks")
+                    if not db.execute("DELETE FROM inbox WHERE name=?", (args.name,)).rowcount:
+                        raise ValueError("No pending task with that name")
+                return 0
+            return worker.serve(db, policy, tasks)
+    except KeyboardInterrupt:
+        return 130
+    except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
+        print(f"workbudget: {exc}", file=sys.stderr)
+        return 1
