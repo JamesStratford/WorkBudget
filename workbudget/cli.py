@@ -1,6 +1,7 @@
 """Command line for the local, per-user queue."""
 
 import argparse
+import ctypes
 import os
 import sqlite3
 import sys
@@ -34,13 +35,18 @@ def parser():
 
 
 def main():
+    # sys.exit expects a signed C int. Keep the original DWORD in history.
+    return ctypes.c_int32(_main()).value
+
+
+def _main():
     try:
-        if len(sys.argv) == 4 and sys.argv[1] == "_task":
+        if len(sys.argv) == 5 and sys.argv[1] == "_task":
             root = config.home()
             policy, tasks = config.load(root)
             name = sys.argv[2]
             with closing(queue.connect(root)) as db:
-                return runner.named(db, policy, name, tasks[name], int(sys.argv[3]))
+                return runner.named(db, policy, name, tasks, int(sys.argv[3]), int(sys.argv[4]))
         cli = parser()
         args = cli.parse_args()
         if args.action == "run":
@@ -75,6 +81,11 @@ def main():
                     pid = int(queue.stat(db, "worker"))
                     if pid and queue.birth(pid) in (-1, queue.stat(db, "born")):
                         raise ValueError("Stop the worker before removing tasks")
+                    queue.reap(db)
+                    if db.execute(
+                        "SELECT 1 FROM tickets WHERE priority=3 AND owner=?", (args.name,)
+                    ).fetchone():
+                        raise ValueError("Wait for the running task before removing it")
                     if not db.execute("DELETE FROM inbox WHERE name=?", (args.name,)).rowcount:
                         raise ValueError("No pending task with that name")
                 return 0

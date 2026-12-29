@@ -1,6 +1,7 @@
 """Use private databases and synthetic load. No external services or real builds."""
 
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -102,6 +103,37 @@ class Budget(unittest.TestCase):
         queue.complete(self.db, a, 1)
         self.assertFalse(joined())
 
+    def test_late_verification_cannot_join_a_follower(self):
+        leader = self.new()
+        runner.join_check(self.db, "same", leader)
+        self.admit(leader)
+        follower = self.new()
+        joined, _ = runner.join_check(self.db, "same", follower)
+        self.db.execute("UPDATE checks SET passed=1 WHERE id=?", (leader,))
+        queue.complete(self.db, leader, 0)
+        self.assertTrue(joined())
+
+        # The follower hasn't collected its result yet, but execution is over.
+        late = self.new()
+        _, older = runner.join_check(self.db, "same", late)
+        self.assertFalse(older)
+        self.assertEqual(self.admit(late), (0, ""))
+
+    def test_status_allows_writes_during_output(self):
+        self.new()
+        with closing(queue.connect(self.root)) as writer:
+            writer.execute("PRAGMA busy_timeout=0")
+
+            def slow_output(*args, **kwargs):
+                try:
+                    worker.enqueue(writer, self.tasks, "first")
+                except sqlite3.OperationalError as exc:
+                    self.fail(f"status blocked enqueue during output: {exc}")
+
+            with patch("builtins.print", slow_output):
+                queue.status(self.db, self.policy)
+            self.assertIsNotNone(next(worker.ready(self.db, self.tasks), None))
+
     def test_sparse_affinity(self):
         self.assertEqual(windows.partitions(0b10101010, 2, 4), [10, 160])
         self.assertEqual(windows.partitions(4, 8, 4), [4])
@@ -119,6 +151,22 @@ class Budget(unittest.TestCase):
         submit(0)
         worker.finish(self.db, self.tasks, row, 0)
         self.assertEqual(next(worker.ready(self.db, self.tasks))["seq"], 151)
+
+    def test_live_task_keeps_its_slot_and_a_new_request_gets_one_more_pass(self):
+        worker.enqueue(self.db, self.tasks, "first")
+        with queue.tx(self.db):
+            ident, row, _ = worker.claim(self.db, self.policy, self.tasks, 0)
+        worker.enqueue(self.db, self.tasks, "first")
+        with queue.tx(self.db):
+            # A replacement dispatcher has a free slot, but the original task is alive.
+            self.assertIsNone(worker.claim(self.db, self.policy, self.tasks, 0)[0])
+        worker.finish(self.db, self.tasks, row, 0, ident=ident)
+        with queue.tx(self.db):
+            second, row, _ = worker.claim(self.db, self.policy, self.tasks, 0)
+        self.assertEqual(row["seq"], 2)
+        worker.finish(self.db, self.tasks, row, 0, ident=second)
+        self.assertFalse(list(worker.ready(self.db, self.tasks)))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM history").fetchone()[0], 2)
 
     def test_order_retry_and_cooldown(self):
         for name in ("post", "first", "second"):

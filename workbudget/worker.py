@@ -6,7 +6,8 @@ import sys
 import time
 from pathlib import Path
 
-from .queue import put, stat, ticket, tx, wait
+from . import queue
+from .queue import put, stat, ticket, tx
 from .windows import birth
 
 
@@ -26,10 +27,13 @@ def enqueue(db, tasks, name):
         )
 
 
-def finish(db, tasks, row, rc):
+def finish(db, tasks, row, rc, *, ident=None, metrics=(0, 0, 0, 0)):
+    """Acknowledge exactly the admitted generation as its ticket is released."""
     now = time.time()
     name = row["name"]
     with tx(db):
+        if ident is not None:
+            queue.record_completion(db, ident, rc, metrics)
         if rc:
             backoff = min(1800, 30 * 2 ** min(6, row["failures"]))
             db.execute(
@@ -72,44 +76,87 @@ def launch(*args):
     return [sys.executable, "-I", str(Path(__file__).with_name("__main__.py")), *args]
 
 
+def claim(db, policy, tasks, cpu):
+    """Refresh ready tickets and reserve one slot in the same transaction."""
+    queue.reap(db)
+    active = set()
+    waiting = {}
+    for r in db.execute("SELECT * FROM tickets WHERE priority=3"):
+        if r["started"] is not None:
+            # A task can outlive its dispatcher and will acknowledge its own request.
+            active.add(r["owner"])
+        elif r["pid"] == os.getpid():
+            waiting[r["owner"]] = r["id"]
+
+    candidates = {}
+    for row in ready(db, tasks):
+        name = row["name"]
+        if name in active:
+            continue
+        ident = waiting.pop(name, None)
+        if ident is None:
+            task = tasks[name]
+            ident = ticket(db, task.kind, name, 3, task.memory_mib, task.drives)
+        candidates[ident] = row
+
+    # A newly queued prerequisite can make a previously ready task ineligible.
+    for ident in waiting.values():
+        db.execute("DELETE FROM tickets WHERE id=?", (ident,))
+    if not candidates:
+        return None, None, ""
+    ident, _, why = queue.admit_one(db, set(candidates), cpu, policy)
+    if ident is not None:
+        # This dispatcher runs serially. Don't block foreground jobs while it is busy.
+        db.execute(
+            "DELETE FROM tickets WHERE pid=? AND priority=3 AND started IS NULL", (os.getpid(),)
+        )
+    return ident, candidates.get(ident), why
+
+
 def serve(db, policy, tasks):
     pid = os.getpid()
     with tx(db):
         other = int(stat(db, "worker"))
         if other and birth(other) in (-1, stat(db, "born")):
             return 0
+        if not db.execute("SELECT 1 FROM inbox").fetchone():
+            return 0
         put(db, "worker", pid)
         put(db, "born", birth(pid))
     try:
+        last = ""
+        prev = queue.system()
+        time.sleep(0.35)
         while True:
+            cpu = queue.busy(prev)
+            prev = queue.system()
             with tx(db):
                 if not db.execute("SELECT 1 FROM inbox").fetchone():
                     put(db, "worker", 0)
                     return 0
-                row = next(ready(db, tasks), None)
+                ident, row, why = claim(db, policy, tasks, cpu)
             if not row:
+                if why and why != last:
+                    print("[workbudget] waiting for " + why, file=sys.stderr, flush=True)
+                last = why
                 time.sleep(1)
                 continue
             name = row["name"]
-            task = tasks[name]
-            ident = ticket(db, task.kind, name, 3, task.memory_mib, task.drives)
-            try:
-                wait(db, ident, policy)
-                # Refresh after waiting so requests made before admission share one run.
-                row = next((r for r in ready(db, tasks) if r["name"] == name), None)
-                if row is None:
-                    continue
-                rc = sp.call(launch("_task", name, str(ident)), stdin=sp.DEVNULL)
-                finish(db, tasks, row, rc)
-                if rc:
-                    print(
-                        f"[workbudget] {name} exited {rc}, retry scheduled",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-            finally:
-                db.execute("DELETE FROM tickets WHERE id=?", (ident,))
+            rc = sp.call(launch("_task", name, str(ident), str(row["seq"])), stdin=sp.DEVNULL)
+            if rc:
+                # The child may have failed before it could acknowledge the request.
+                if db.execute("SELECT 1 FROM tickets WHERE id=?", (ident,)).fetchone():
+                    finish(db, tasks, row, rc, ident=ident)
+                print(
+                    f"[workbudget] {name} exited {rc}, retry scheduled",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            last = ""
+            prev = queue.system()
+            time.sleep(0.35)
     finally:
         with tx(db):
+            db.execute("DELETE FROM tickets WHERE pid=? AND priority=3", (pid,))
             if stat(db, "worker") == pid:
                 put(db, "worker", 0)

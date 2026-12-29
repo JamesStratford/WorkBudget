@@ -86,9 +86,11 @@ workbudget drain
 
 - `enqueue` records a known name and returns. It never starts a process from a command stored in SQLite.
 - `drain` runs one dispatcher in the calling terminal until the inbox is empty. Run it from a separate terminal or a trusted hook after submitting work. A second dispatcher exits if one already owns the queue.
+- If a task is waiting for memory, a drive or an exclusive workload, the dispatcher can run another eligible task first.
 - Requests before admission share a run. A new request during execution schedules another pass. Delay and cooldown are in seconds. `after = ["refresh"]` waits for pending refresh work without submitting it.
 - Tasks run at idle priority with stdin closed. Failures retry after 30 seconds with exponential backoff up to 30 minutes. Stop with Ctrl+C. Resume pending requests with `drain`, or use `workbudget forget refresh` with the worker stopped.
-- Use repeatable tasks. A crash between execution and acknowledgement can cause a repeat. Foreground commands have no automatic retries.
+- If the dispatcher exits while a task is still running, you can restart `drain`. The running task records its own result, and the replacement dispatcher skips that task until it finishes. `forget` rejects requests while the dispatcher or the named task is running.
+- Use repeatable tasks. A crash of the task process between execution and acknowledgement can cause a repeat. Foreground commands have no automatic retries.
 
 ## Use with Claude Code, Codex or other agents
 

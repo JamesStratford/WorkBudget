@@ -9,6 +9,7 @@ import sys
 import time
 from pathlib import Path
 
+from . import worker
 from .queue import complete, reap, stat, ticket, tx, wait
 from .windows import birth, confine, usage
 
@@ -44,7 +45,9 @@ def join_check(db, key, ident):
         db.execute("INSERT INTO checks(id,digest) VALUES(?,?)", (ident, key))
         older = list(
             db.execute(
-                "SELECT id FROM checks JOIN tickets USING(id) WHERE digest=? AND id<?", (key, ident)
+                """SELECT id FROM checks JOIN tickets USING(id)
+                   WHERE digest=? AND id<? AND passed=0 AND slot IS NOT -1""",
+                (key, ident),
             )
         )
         if older:
@@ -114,7 +117,6 @@ def foreground(db, policy, args):
                 time.sleep(0.5)
             if joined():
                 print("[workbudget] identical concurrent verification passed", file=sys.stderr)
-                db.execute("UPDATE checks SET passed=1 WHERE id=?", (ident,))
                 rc = 0
                 return rc
             if older:
@@ -135,13 +137,17 @@ def foreground(db, policy, args):
         complete(db, ident, rc, usage(job) if job else (0, 0, 0, 0))
 
 
-def named(db, policy, name, task, ident):
+def named(db, policy, name, tasks, ident, seq):
     # A Windows venv can insert a redirector between the worker and this interpreter.
     # Check the registered process and creation time, then claim the ticket atomically.
     with tx(db):
         row = db.execute("SELECT * FROM tickets WHERE id=?", (ident,)).fetchone()
+        pending = db.execute(
+            "SELECT name, ? AS seq, failures FROM inbox WHERE name=? AND seq>=?", (seq, name, seq)
+        ).fetchone()
         if (
             not row
+            or not pending
             or row["pid"] != stat(db, "worker")
             or row["born"] != birth(row["pid"])
             or row["owner"] != name
@@ -152,11 +158,14 @@ def named(db, policy, name, task, ident):
         db.execute(
             "UPDATE tickets SET pid=?,born=? WHERE id=?", (os.getpid(), birth(os.getpid()), ident)
         )
-    mask = policy.masks[row["slot"]]
-    job = confine(mask, True)
+    job = None
     rc = 1
     try:
+        task = tasks[name]
+        mask = policy.masks[row["slot"]]
+        job = confine(mask, True)
         rc = run(task.command, mask.bit_count(), 2700, cwd=task.cwd, background=True)
         return rc
     finally:
-        complete(db, ident, rc, usage(job))
+        metrics = usage(job) if job else (0, 0, 0, 0)
+        worker.finish(db, tasks, pending, rc, ident=ident, metrics=metrics)
