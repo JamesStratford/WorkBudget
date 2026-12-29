@@ -38,10 +38,11 @@ All WorkBudget options go **before the owner**. Arguments after it belong to the
 | CPU | By default two slots each get up to four logical CPUs. The launcher reduces these counts to fit its available affinity mask. |
 | Memory | Keep a quarter of physical RAM free up to 6,144 MiB. Count new reservations for 30 seconds. Each admission decision refreshes waiting estimates from the last five positive peak measurements for successful jobs of each kind, keeping the requested memory as a minimum. |
 | Load | Defer new jobs at 92% CPU utilisation and named background tasks at 80%. After 90 seconds a lone foreground job can use half the usual reserve if CPU is below 80%. |
-| Order | Urgent jobs (`--blocking`) precede ordinary jobs, followed by background tasks. Waiting jobs gain priority every two minutes. An ineligible job does not block eligible work. |
+| Order | Urgent jobs (`--blocking`) precede ordinary jobs, followed by background tasks. Waiting jobs gain priority every two minutes. Smaller jobs can pass a blocked request unless a solo job is waiting for slots to empty. |
 | Disk | Jobs declaring overlapping `--drives` wait for one another. For example, `CD` reserves C and D. |
 | Runtime | The default limit is 2,700 seconds of execution. Set `--timeout SECONDS` from 1 to 4,294,967. Queue time is separate. |
-| Exit | Child exit code on completion, 124 on timeout, 127 for a missing executable, 130 on a handled interrupt. |
+| Queue | Wait up to 900 seconds for admission. Set `--queue-timeout SECONDS` for one run or `queue_timeout` under `[limits]` for the profile. Both take positive integers. |
+| Exit | Child exit code on completion, 1 for an impossible estimate, 125 on queue timeout, 124 on execution timeout, 127 for a missing executable, 130 on a handled interrupt. |
 
 `--memory` is an estimate in MiB. The defaults are 1,536 for builds and tests, 4,096 for Blender and 2,048 for FFmpeg and ShaderCompiler. `--kind` groups similar jobs for peak estimates and exclusivity. The observed contribution is capped at 8,192 MiB. RAM and drive reservations are cooperative. They cannot evict processes or throttle unrelated applications.
 
@@ -52,6 +53,30 @@ On a machine with unused logical CPUs, set `spare_threads = 1` or `2` under `[li
 Jobs run below normal priority. The launcher sets `OMP_NUM_THREADS` and `DOTNET_PROCESSOR_COUNT` to the slot width and disables .NET compiler sharing and MSBuild node reuse for the child. Nested foreground calls share the outer slot. Each launcher stops its command tree before recording results, including on timeout.
 
 If the queue database remains locked after bounded retries, the launcher warns on stderr and preserves the command's exit code. It saves the result, timing and measurements in a temporary `.workbudget-<ticket>.json` file in the profile. The next admission recovers foreground history. The dispatcher recovers named results, including on restart. WorkBudget deletes the file after the database transaction commits. If the profile also rejects file writes, history may be incomplete.
+
+### When memory is tight
+
+WorkBudget rejects a job if its effective estimate plus the smallest applicable reserve exceeds physical RAM. Foreground jobs use half the configured reserve for this check. Background tasks use the full reserve. A request that could fit later waits up to the queue limit. Check `workbudget status` for elapsed wait and the limit. An expired command never starts.
+
+To let Windows handle memory for one job, add `--solo` before the owner.
+
+```powershell
+workbudget run --solo --queue-timeout 1800 --memory 40960 art blender -b scene.blend -f 1
+```
+
+When the solo job reaches the front, WorkBudget lets running jobs finish and stops filling slots behind it. It then skips the memory check and runs the command alone in one normal CPU slot. New jobs in that profile wait, including those eligible for a spare slot, unless explicitly overridden. CPU pressure checks, process priority, and execution limits still apply. Use the flag on the outermost command. Upgrade all launchers sharing a profile before using this mode.
+
+Windows may page to disk, slow down, or fail an allocation. Other programs and independent profiles can still use RAM. WorkBudget never switches to solo mode automatically.
+
+### Starting immediately
+
+**Warning** — `--override` can disrupt other agents' work and reduce workstation capacity. Check `workbudget status` and weigh the cost of waiting against CPU, disk and memory contention. The agent decides for each command. WorkBudget never retries automatically with this flag.
+
+```powershell
+workbudget run --override urgent dotnet test
+```
+
+This starts a foreground job immediately, even alongside a solo job. It skips queue ordering, occupied slots, pressure checks, drive locks and workload exclusivity. It can cause paging or allocation failures. The job keeps its below-normal priority, CPU affinity, execution timeout and process cleanup. It uses the configured spare CPU mask when available, otherwise the last normal slot's CPUs. Other jobs keep running. Status marks the job as `override` and ordinary admissions count its resource use. Use either `--solo` or `--override` on the outer command.
 
 ## Configure the shared profile
 
@@ -64,6 +89,7 @@ To customise the scheduler, copy [config.example.toml](config.example.toml) to `
 slots = 2
 threads = 4
 reserve_mib = 4096
+queue_timeout = 900
 exclusive = ["index", "render", "blender"]
 ```
 
@@ -94,6 +120,7 @@ workbudget drain
 - `drain` runs one dispatcher in the calling terminal until the inbox is empty. Run it from a separate terminal or a trusted hook after submitting work. A second dispatcher exits if one already owns the queue.
 - If you remove a task from the configuration, `drain` processes the remaining configured work and leaves the unknown request pending. It exits with code 1 and lists the missing names. Restore the configuration or use `workbudget forget NAME` for each obsolete request.
 - If a task is waiting for memory, a drive or an exclusive workload, the dispatcher can run another eligible task first.
+- Set `solo = true` in an individual task table for exclusive execution with Windows managing memory. The queue clock starts when the dispatcher first considers a ready task, after its initial delay and prerequisites. If a queued task times out or becomes impossible, `drain` leaves it and its dependents pending, processes independent work, and exits with an error. Run `drain` again to retry with a fresh wait.
 - Requests before admission share a run. A new request during execution schedules another pass. Delay and cooldown are in seconds. `after = ["refresh"]` waits for pending refresh work without submitting it.
 - If you request both `refresh` and a dependent task again during a refresh, the dependent task waits for the second refresh. Later refresh requests alone do not keep postponing the dependent task.
 - Tasks run at idle priority with stdin closed. Failures retry after 30 seconds with exponential backoff up to 30 minutes. Stop with Ctrl+C. Resume pending requests with `drain`, or use `workbudget forget refresh` with the worker stopped.
@@ -106,6 +133,8 @@ workbudget drain
 Add a rule like this to your project's agent instructions and use the same profile for every tool.
 
 > Run one heavy job per session through `workbudget run OWNER COMMAND [ARGS...]`. Use a branch or session name as OWNER. Wait in a background shell and check the exit code. Keep searches and small checks outside the queue. Inspect `workbudget status` before repeating work.
+>
+> Use normal scheduling by default. You may decide to add `--override` before OWNER for an immediate start if the cost of waiting outweighs the risk of disrupting other agents' work and reducing workstation capacity. Check status first. Use `--solo` when a large job can wait to run alone.
 
 No agent hooks, model credentials or network services are required. Only wrapped commands participate.
 

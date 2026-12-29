@@ -12,8 +12,13 @@ import time
 from pathlib import Path
 
 from . import results, worker
-from .queue import SHARED, complete, register_check, stat, ticket, tx, wait
+from .queue import OVERRIDE, SHARED, complete, register_check, stat, ticket, tx, wait
 from .windows import birth, cancellation, confine, execute, timestamp, usage
+
+OVERRIDE_WARNING = (
+    "Start immediately alongside other jobs, even solo jobs. "
+    "This may disrupt other agents' work and reduce workstation capacity."
+)
 
 
 def join_key(cmd, timeout):
@@ -156,29 +161,49 @@ def account(db, ident, rc, metrics, *, finished=None, pending=None, tasks=None, 
 
 def foreground(db, policy, args):
     owner, cmd, timeout = args.owner, args.command, args.timeout
+    solo = getattr(args, "solo", False)
+    override = getattr(args, "override", False)
+    queue_timeout = getattr(args, "queue_timeout", None) or policy.queue_timeout
     if os.environ.get("WORKBUDGET_ACTIVE"):
+        if solo or override:
+            raise ValueError("Use --solo or --override on the outer job. Nested jobs share its slot.")
         with confine() as job:
             return run(cmd, int(os.environ["WORKBUDGET_ACTIVE"]), timeout, job=job)
     kind, mb = classify(cmd)
-    key = join_key(cmd, timeout)
+    if override:
+        print(f"[workbudget] WARNING --override: {OVERRIDE_WARNING}", file=sys.stderr, flush=True)
+    key = None if override else join_key(cmd, timeout)
     with tx(db):
         ident = ticket(
-            db, args.kind or kind, owner, 1 if args.blocking else 2, args.memory or mb, args.drives
+            db, args.kind or kind, owner, 1 if args.blocking else 2, args.memory or mb, args.drives,
+            solo=solo, queue_timeout=queue_timeout,
         )
-        if key:
+        if override:
+            # Publish the running ticket atomically. Other launchers still see
+            # its resource use, and normal completion and crash recovery apply.
+            db.execute("UPDATE tickets SET started=created,slot=? WHERE id=?", (OVERRIDE, ident))
+        elif key:
             register_check(db, key, ident)
     metrics = (0, 0, 0, 0)
     finished = None
     rc = 1
     try:
-        slot = wait(db, ident, policy)
+        slot = OVERRIDE if override else wait(db, ident, policy)
         if slot == SHARED:
             print("[workbudget] identical concurrent verification passed", file=sys.stderr)
             rc = 0
             return rc
-        mask = policy.mask(slot)
+        if override:
+            mask = policy.spare_mask or policy.masks[-1]
+            label = "override"
+        else:
+            mask = policy.mask(slot)
+            label = f"slot {slot}"
+        if solo:
+            print("[workbudget] solo: Windows manages memory. Paging may slow the PC.",
+                  file=sys.stderr, flush=True)
         print(
-            f"[workbudget] slot {slot}, {args.kind or kind}, {mask.bit_count()} threads",
+            f"[workbudget] {label}, {args.kind or kind}, {mask.bit_count()} threads",
             file=sys.stderr,
             flush=True,
         )
@@ -225,6 +250,8 @@ def named(db, policy, name, tasks, ident, seq, token=None):
         if name not in tasks or row["slot"] >= len(policy.masks):
             raise ValueError("Task or slot configuration changed after admission")
         task = tasks[name]
+        if task.solo != bool(row["solo"]):
+            raise ValueError("Task solo setting changed after admission")
         mask = policy.masks[row["slot"]]
         with cancellation(token) as event, confine(mask, True, cancel=event) as job:
             try:

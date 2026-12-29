@@ -20,6 +20,7 @@ class Budget(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.db = self.enterContext(closing(queue.connect(self.root)))
         self.free = self.enterContext(patch.object(queue, "available", return_value=16000))
+        self.enterContext(patch.object(queue, "physical_mib", return_value=32768))
         self.policy = config.Policy([15, 240], 6144, ("blender", "index"))
         self.tasks = {
             name: config.Task([sys.executable], self.root, name, 768, "", 0, 0, [])
@@ -159,6 +160,57 @@ class Budget(unittest.TestCase):
             self.assertEqual(self.admit(ident)[0], 0)
             queue.complete(self.db, ident, 0, (peak, 0, 0, 0))
         self.assertEqual(queue.peak_estimate(self.db, "tests"), 3000)
+
+    def test_impossible_memory_uses_minimum_reserve_and_refreshed_peak(self):
+        with patch.object(queue, "physical_mib", return_value=8192):
+            ident = queue.ticket(self.db, "tests", "exact", 2, 5120, "")
+            self.free.return_value = 8192
+            self.assertEqual(self.admit(ident)[1], "memory reserve")
+            self.db.execute("UPDATE tickets SET created=created-91")
+            self.assertEqual(self.admit(ident)[0], 0)
+            follower = self.new()
+            queue.complete(self.db, ident, 0, (5121, 0, 0, 0))
+            with self.assertRaisesRegex(queue.AdmissionError, "5121.*3072.*8192"):
+                self.admit(follower)
+            background = queue.ticket(self.db, "index", "background", 3, 2049, "")
+            with self.assertRaisesRegex(queue.AdmissionError, "2049.*6144.*8192"):
+                self.admit(background)
+
+    def test_solo_drains_and_excludes_all_slots_until_release(self):
+        self.policy = replace(self.policy, spare_mask=256)
+        first = self.new()
+        self.assertEqual(self.admit(first)[0], 0)
+        solo = queue.ticket(self.db, "render", "large", 2, 999999, "", solo=True)
+        with closing(queue.connect(self.root)) as other:
+            small = queue.ticket(other, "build", "small", 2, 128, "")
+            self.assertIn("solo", queue.admit(other, small, 0, self.policy)[1])
+            self.assertIsNone(self.admit(solo)[0])
+            queue.complete(self.db, first, 0)
+            self.free.return_value = 1
+            self.assertEqual(self.admit(solo, 95)[1], "CPU pressure")
+            self.assertEqual(self.admit(solo)[0], 0)
+            self.free.return_value = 32000
+            self.policy = replace(self.policy, masks=[15])
+            self.db.execute("UPDATE tickets SET started=started-40")
+            self.assertIn("solo", queue.admit(other, small, 0, self.policy, quiet=True)[1])
+            queue.complete(self.db, solo, 1)
+            self.assertEqual(self.admit(small)[0], 0)
+
+    def test_expired_solo_cannot_block_or_start(self):
+        solo = queue.ticket(self.db, "tests", "solo", 2, 1, "", solo=True,
+                            created=queue.NOW()-10, queue_timeout=10)
+        self.assertEqual(self.admit(self.new())[0], 0)
+        with self.assertRaises(queue.QueueTimeout):
+            self.admit(solo)
+
+    def test_old_launcher_must_finish_before_solo_can_start(self):
+        old = self.new()
+        self.db.execute("UPDATE tickets SET solo=NULL,created=created-1800")
+        solo = queue.ticket(self.db, "render", "large", 1, 999999, "", solo=True)
+        self.free.return_value = 1
+        self.assertIn("older launcher", self.admit(solo)[1])
+        self.db.execute("DELETE FROM tickets WHERE id=?", (old,))
+        self.assertEqual(self.admit(solo)[0], 0)
 
     def test_admission_refresh_scales_with_waiters(self):
         # Count SQLite instructions instead of depending on host load or wall time.
@@ -379,6 +431,10 @@ class Budget(unittest.TestCase):
         profile.mkdir()
         with closing(sqlite3.connect(profile / "queue.db")) as old:
             old.executescript("""
+                CREATE TABLE tickets(id INTEGER PRIMARY KEY, pid INTEGER, born INTEGER,
+                    kind TEXT, owner TEXT, priority INTEGER, mb INTEGER, drive TEXT,
+                    created REAL, started REAL, slot INTEGER, requested INTEGER);
+                INSERT INTO tickets VALUES(20,1,2,'first','first',3,128,'',10,20,0,128);
                 CREATE TABLE attempts(id INTEGER PRIMARY KEY, owner TEXT UNIQUE,
                     seq INTEGER, kind TEXT, created REAL, started REAL);
                 INSERT INTO attempts VALUES(20,'first',2,'first',10,20);
@@ -388,6 +444,8 @@ class Budget(unittest.TestCase):
                 INSERT INTO history VALUES(1,'tests','old',2,3,0,10,1,0,0,5);
             """)
         with closing(queue.connect(profile)) as db:
+            active = db.execute("SELECT slot,solo,queue_timeout FROM tickets").fetchone()
+            self.assertEqual(tuple(active), (0, None, None))
             previous = db.execute("SELECT duration,estimated FROM history").fetchone()
             self.assertEqual(tuple(previous), (3, 0))
             attempt = db.execute("SELECT seq,detected FROM attempts").fetchone()

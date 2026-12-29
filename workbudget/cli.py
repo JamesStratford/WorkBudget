@@ -14,9 +14,14 @@ from . import config, queue, runner, worker
 def parser():
     cli = argparse.ArgumentParser(prog="workbudget", description=__doc__)
     commands = cli.add_subparsers(required=True, dest="action")
-    run = commands.add_parser("run", help="wait for capacity and run a command")
+    run = commands.add_parser("run", help="run a command", allow_abbrev=False)
     run.add_argument("--kind", help="workload name for exclusivity and memory estimates")
     run.add_argument("--memory", type=int, help="estimated peak memory in MiB")
+    mode = run.add_mutually_exclusive_group()
+    mode.add_argument("--solo", action="store_true",
+                      help="run alone and let Windows manage memory, including paging")
+    mode.add_argument("--override", action="store_true", help=runner.OVERRIDE_WARNING)
+    run.add_argument("--queue-timeout", type=int, help="maximum admission wait in seconds")
     run.add_argument("--drives", default="", help="drive letters to reserve, e.g. CD")
     run.add_argument("--blocking", action="store_true", help="prioritise an urgent job")
     run.add_argument("--timeout", type=int, default=2700, help="execution limit in seconds")
@@ -59,6 +64,8 @@ def _main():
                 config.label(args.kind)
             if args.memory is not None:
                 config.number(args.memory, "memory")
+            if args.queue_timeout is not None:
+                config.number(args.queue_timeout, "queue-timeout")
             # Windows waits take a DWORD in milliseconds. 0xFFFFFFFF means infinite.
             config.number(args.timeout, "timeout", high=0xFFFFFFFE // 1000)
             args.drives = config.drives(args.drives)
@@ -77,6 +84,10 @@ def _main():
                         return 0
                     time.sleep(5)
             if args.action == "enqueue":
+                task = tasks.get(args.name)
+                if task and not task.solo:
+                    estimate = max(task.memory_mib, queue.peak_estimate(db, task.kind))
+                    queue.check_memory(estimate, policy, background=True)
                 worker.enqueue(db, tasks, args.name)
                 print(f"Queued {args.name}. Run 'workbudget drain' to process pending tasks.")
                 return 0
@@ -107,6 +118,9 @@ def _main():
             return worker.serve(db, policy, tasks)
     except KeyboardInterrupt:
         return 130
+    except queue.QueueTimeout as exc:
+        print(f"workbudget: {exc}", file=sys.stderr)
+        return 125
     except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
         print(f"workbudget: {exc}", file=sys.stderr)
         return 1

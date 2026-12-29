@@ -74,14 +74,14 @@ def retry(db, name, failures):
     )
 
 
-def ready(db, tasks):
+def ready(db, tasks, *, include_delayed=False):
     rows = {r["name"]: r for r in db.execute("SELECT * FROM inbox ORDER BY first,rowid")}
     satisfied = {
         (r["task"], r["prerequisite"])
         for r in db.execute("SELECT task,prerequisite FROM dependencies WHERE required=0")
     }
     for name, row in rows.items():
-        if name not in tasks or row["due"] > time.time():
+        if name not in tasks or (not include_delayed and row["due"] > time.time()):
             continue
         # A fresh burst after a successful prerequisite must not starve downstream work.
         if any(p in rows and (name, p) not in satisfied for p in tasks[name].after):
@@ -176,7 +176,10 @@ def claim(db, policy, tasks, cpu):
             task = tasks[name]
             since = stat(db, "waiting:" + name) or queue.NOW()
             put(db, "waiting:" + name, since)
-            ident = ticket(db, task.kind, name, 3, task.memory_mib, task.drives, created=since)
+            ident = ticket(
+                db, task.kind, name, 3, task.memory_mib, task.drives, created=since,
+                solo=task.solo, queue_timeout=policy.queue_timeout,
+            )
         candidates[ident] = row
 
     # A newly queued prerequisite can make a previously ready task ineligible.
@@ -220,17 +223,40 @@ def serve(db, policy, tasks):
                 flush=True,
             )
         last = ""
+        eligible = tasks.copy()
+        failure = 0
         prev = queue.system()
         time.sleep(0.35)
         while True:
             cpu = queue.busy(prev)
             prev = queue.system()
             with tx(db):
-                ident, row, why = claim(db, policy, tasks, cpu)
+                rejected = ""
+                try:
+                    ident, row, why = claim(db, policy, eligible, cpu)
+                except queue.AdmissionError as exc:
+                    # Preserve the request and its dependencies. A fresh drain
+                    # can retry it without inheriting an expired deadline.
+                    name = db.execute(
+                        "SELECT owner FROM tickets WHERE id=?", (exc.ident,)
+                    ).fetchone()[0]
+                    db.execute("DELETE FROM tickets WHERE id=?", (exc.ident,))
+                    db.execute("DELETE FROM stats WHERE k=?", ("waiting:" + name,))
+                    del eligible[name]
+                    failure = 125 if isinstance(exc, queue.QueueTimeout) else 1
+                    rejected = f"[workbudget] {name} remains pending: {exc}"
+                    row = None
+                stalled = failure and not row and not any(ready(db, eligible, include_delayed=True))
                 pending = {r[0] for r in db.execute("SELECT name FROM inbox")}
                 if not pending:
                     put(db, "worker", 0)
-                    return 0
+                    return failure
+            if rejected:
+                print(rejected, file=sys.stderr, flush=True)
+            if stalled:
+                return failure
+            if rejected:
+                continue
             # Report missing configuration only after recovery has committed.
             if pending.isdisjoint(tasks):
                 names = ", ".join(sorted(pending))

@@ -15,6 +15,7 @@ class Policy:
     reserve_mib: int
     exclusive: tuple[str, ...]
     spare_mask: int = 0
+    queue_timeout: int = 900
 
     def mask(self, slot):
         if slot == len(self.masks) and self.spare_mask:
@@ -32,6 +33,7 @@ class Task:
     cooldown: int
     delay: int
     after: list[str]
+    solo: bool = False
 
 
 def home():
@@ -79,7 +81,7 @@ def load(root):
     raw = tomllib.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
     table(raw, "limits tasks")
     limits = raw.get("limits", {})
-    table(limits, "slots threads spare_threads reserve_mib exclusive")
+    table(limits, "slots threads spare_threads reserve_mib exclusive queue_timeout")
     allowed = affinity()
     masks = partitions(
         allowed,
@@ -91,14 +93,18 @@ def load(root):
     unused = allowed & ~sum(masks)
     spare = partitions(unused, 1, extra)[0] if extra and unused else 0
     exclusive = tuple(names(limits.get("exclusive", ["blender", "index"])))
-    policy = Policy(masks, reserve, exclusive, spare)
+    timeout = number(limits.get("queue_timeout", Policy.queue_timeout), "queue_timeout")
+    policy = Policy(masks, reserve, exclusive, spare, timeout)
     tasks = {}
     entries = raw.get("tasks", {})
     if not isinstance(entries, dict):
         raise ValueError("Expected a tasks table")
     for name, item in entries.items():
         label(name)
-        table(item, "command cwd kind memory_mib drives cooldown delay after")
+        table(item, "command cwd kind memory_mib drives cooldown delay after solo")
+        solo = item.get("solo", False)
+        if not isinstance(solo, bool):
+            raise ValueError(f"{name} needs a boolean solo setting")
         cmd = item.get("command")
         cwd = item.get("cwd")
         if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) for x in cmd):
@@ -118,6 +124,7 @@ def load(root):
             number(item.get("cooldown", 0), "cooldown", 0),
             number(item.get("delay", 10), "delay", 0),
             names(item.get("after", [])),
+            solo,
         )
     remaining = set(tasks)
     while remaining:
