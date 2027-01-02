@@ -1,10 +1,11 @@
 import tempfile
 import unittest
-from contextlib import closing, redirect_stdout
+from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
 
-from tests.cloud_fakes import Clock, FakeService, NeverArrives, NoMachine, Runs, TurnedAway
+from cloud_fakes import Clock, FakeService, NeverArrives, NoMachine, Runs, TurnedAway
+
 from workbudget.cloud import command
 from workbudget.cloud.batch import Order
 from workbudget.cloud.ledger import Ledger, OverCap
@@ -176,9 +177,21 @@ class ClosedSenders(SenderCase):
         batch, second = self.crash_after_launch(), self.another_sender()
         with self.assertRaises(AlreadyFollowed):
             second.follow(batch)
-        self.clock.sleep(PATIENCE + 1)
-        self.assertEqual(["done"], self.outcomes(second.follow(batch)))
+        self.assertEqual(["done"], self.outcomes(second.take_over(batch)))
         self.assertEqual(1, len(self.service.launches))
+
+    def test_a_batch_is_not_taken_from_a_sender_that_is_still_there(self):
+        batch, second = self.sender.send(self.order(), Parcel()), self.another_sender()
+        sleep = self.clock.sleep
+
+        def while_the_first_goes_on(seconds):
+            sleep(seconds)
+            self.ledger.follow(batch, self.sender.name, PATIENCE)
+
+        self.ledger.follow(batch, self.sender.name, PATIENCE)
+        second.sleep = while_the_first_goes_on
+        with self.assertRaises(AlreadyFollowed):
+            second.take_over(batch)
 
     def test_the_next_sender_settles_what_a_closed_one_left(self):
         self.crash_after_launch()
@@ -283,7 +296,9 @@ class Command(SenderCase):
     def call(self, *words):
         printed = StringIO()
         with redirect_stdout(printed):
-            code = command.main(list(words), home=self.folder, connect=lambda: self.service)
+            code = command.main(
+                list(words), home=self.folder, connect=lambda: self.service, now=self.clock
+            )
         return code, printed.getvalue()
 
     def test_a_refusal_has_its_own_exit_code_and_says_what_to_do(self):
@@ -298,9 +313,14 @@ class Command(SenderCase):
         self.assertIn("monthly_cap_dollars = 5.00", (self.folder / "cloud.toml").read_text())
         self.assertIn("gpu24  l4x1", printed)
 
+    def test_prices_take_jobs_started_elsewhere_into_account(self):
+        self.service.start_elsewhere("x", "a10g-large", self.clock(), 6000)
+        self.clock.sleep(6000)
+        printed = self.call("prices")[1]
+        self.assertIn("99 minutes left under the cap", printed.split("a10g-large")[1])
+
     def test_status_shows_what_is_left_and_who_is_waiting(self):
-        with closing(Ledger(self.folder / "ledger.db", 5 * DOLLAR)) as ledger:
-            Sender(ledger, self.service).send(self.order(), Parcel())
+        self.sender.send(self.order(), Parcel())
         code, printed = self.call("status")
         self.assertEqual(0, code)
         self.assertIn("$5.00", printed)

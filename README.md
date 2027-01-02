@@ -209,6 +209,45 @@ Matching requests compete for admission using their own priority and resource es
 
 Leave this unset for mutable checkouts, separate reports, coverage files or commands with side effects. WorkBudget cannot validate the completeness of a fingerprint.
 
+## Run scripts on rented machines
+
+`workbudget cloud` sends a command to a rented Linux machine, waits for it and brings its results back. Each job gets its own machine, so nothing queues for this computer. A monthly cap limits what all of your terminals and agents can spend together.
+
+It uses [Hugging Face Jobs](https://huggingface.co/docs/hub/jobs), which needs an account with prepaid credit.
+
+```powershell
+python -m pip install ".[cloud]"
+hf auth login
+workbudget cloud prices
+workbudget cloud run my-branch --send src tests --minutes 10 -- bash tests/run.sh
+workbudget cloud run my-branch --machine gpu24 --send tools --each jug chest lamp -- python tools/make.py "{each}"
+```
+
+- `--send` names the files and folders the command needs. In a Git checkout, ignored files stay behind unless you name them or their folder. The command starts in a folder with the same layout.
+- The command writes what it wants to keep to the folder in `$RESULTS`. Everything there comes back to `cloud-results/<batch>`, with the machine's log. Files that were closed before a job was stopped or ran out of time come back too.
+- `--each` runs the command once per value, all at the same time. `{each}` in the command becomes the value, as does `$EACH` in a script.
+- `--machine` takes `cpu`, `gpu24`, `gpu48` or `gpu80`, named after the graphics memory in GB, or an exact name from `workbudget cloud prices`. If no machine of the cheapest kind is free within three minutes, the job tries the next kind.
+- `--minutes` is a hard limit per job, including downloading the image and installing packages. It also decides how much of the cap is held, so keep it close to what the job needs.
+- `--image` picks another container image. The default has Python 3.12 and `uv`.
+
+The exit code is 0 when every job succeeded, 1 when one did not, 2 when something was wrong with the request and 75 when the cap left no room. If the sending terminal closes, the machines carry on: `workbudget cloud fetch <batch>` picks the batch up again, `workbudget cloud stop <batch>` ends it and `workbudget cloud status` shows what is running and spent.
+
+### The spending cap
+
+The cap is `monthly_cap_dollars` in `.workbudget/cloud/cloud.toml` in your home folder. It starts at $5 per calendar month (UTC), and no `workbudget cloud` command changes it.
+
+Before anything is rented, the most each job could cost is held: the price of the dearest machine it may use, for every minute it may run plus one. If that does not fit in what is left, nothing is sent. When a job ends, the hold is replaced by the cost of the minutes it used. That rule is [proved](verification/spending) to keep the total within the cap for any sequence of jobs, and the tests compare the real ledger with the proved one.
+
+What the cap cannot do:
+
+- It cannot stop jobs that were started without this command. They count against the cap as they run, so they leave less for everything else.
+- Costs are worked out from list prices and recorded times, not read from your bill. Taxes and storage are not included.
+- It is a guard against mistakes, not against someone who edits the file or uses your account directly. Keep only as much prepaid credit as you are willing to lose.
+
+### What is sent, and where
+
+Files go to a private storage bucket called `workbudget-cloud` in your own account, and nothing is sent if that bucket is public. They are deleted once the results are back. Files whose names suggest secrets, such as `.env` and private keys, are left out and listed. Their contents are not checked, so look at what you send.
+
 ## Trust and limits
 
 Use your own trusted configuration, executables, working directories and environment. Anyone who can modify that profile can change which commands run when you drain it. Never run an untrusted profile with higher privileges. WorkBudget is a resource scheduler. It provides no security isolation or privilege escalation. It installs no hooks and sends no telemetry.
@@ -220,6 +259,8 @@ Affinity selection works within a single Windows processor group. Some restricte
 ```powershell
 python -m unittest discover -s tests -v
 ```
+
+Changes to the spending rule in `verification/spending` need [Bend 2](https://github.com/HigherOrderCO/Bend2) and `lawcheck`. Run `verification/spending/check.sh` there.
 
 Tests use temporary profiles, simulated pressure and small, real Windows child processes. The [Windows workflow](.github/workflows/windows.yml) builds a wheel and runs tests against the installed package from outside the checkout.
 

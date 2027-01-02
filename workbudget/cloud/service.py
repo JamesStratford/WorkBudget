@@ -85,10 +85,13 @@ class HuggingFace:
         try:
             import huggingface_hub
             from huggingface_hub.errors import HfHubHTTPError
+            from huggingface_hub.utils import disable_progress_bars
         except ImportError as error:
             raise ServiceError(
                 'renting machines needs one more package: pip install "workbudget[cloud]"'
             ) from error
+        # An agent pays for every line it reads, and a progress bar is hundreds of them.
+        disable_progress_bars()
         self.hub = huggingface_hub
         self.answered_badly = HfHubHTTPError
         # The HTTP library's own base error, which also covers timeouts and dropped connections.

@@ -88,6 +88,8 @@ class Totals:
 
 
 def dollars(amount):
+    if 0 < amount < MICRO // 100:
+        return "under 1 cent"
     return f"${amount / MICRO:.2f}"
 
 

@@ -20,7 +20,7 @@ from .service import Launch, Refused, ServiceError, Unclear
 
 POLL = 10
 # A batch whose sender has been silent for this long may be taken over.
-PATIENCE = 120
+PATIENCE = 60
 # How long to wait for a machine before trying the next kind, and for the last kind.
 SWITCH_AFTER = 180
 LAST_WAIT = 1800
@@ -120,6 +120,15 @@ class Sender:
             if all(jobs[-1]["paid"] is not None for jobs in tries.values()):
                 return self._collect(batch, order, remote, tries)
             self.sleep(POLL)
+
+    def take_over(self, batch):
+        """Follow a batch whose sender may have been closed only moments ago."""
+        self.order(batch)
+        for _ in range(PATIENCE // POLL + 1):
+            if self.ledger.follow(batch, self.name, PATIENCE):
+                break
+            self.sleep(POLL)
+        return self.follow(batch)
 
     def order(self, batch):
         row = self.ledger.batch(batch)

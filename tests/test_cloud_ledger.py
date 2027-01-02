@@ -1,4 +1,5 @@
 import multiprocessing
+import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
@@ -136,6 +137,15 @@ class Cap(unittest.TestCase):
                 sender.join()
             self.assertEqual([0] * 4, [sender.exitcode for sender in senders])
             self.assertEqual(25, sum(granted))
+
+    def test_a_sender_waits_while_another_is_deciding(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "ledger.db"
+            with closing(Ledger(path, cap=25)) as first, closing(Ledger(path, cap=25)) as second:
+                second.db.execute("PRAGMA busy_timeout = 0")
+                with first.writing(), self.assertRaises(sqlite3.OperationalError):
+                    second.hold([hold("a", 1)])
+                second.hold([hold("a", 1)])
 
     def test_only_one_process_follows_a_batch_until_it_goes_quiet(self):
         self.ledger.open_batch("b", "me", "{}", [hold("a", 1)])

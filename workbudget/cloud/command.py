@@ -2,6 +2,7 @@
 
 import argparse
 import sys
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -69,7 +70,7 @@ def split_command(words):
     return words[:place], tuple(words[place + 1:])
 
 
-def main(words, home=settings.HOME, connect=HuggingFace):
+def main(words, home=settings.HOME, connect=HuggingFace, now=time.time):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
@@ -81,7 +82,7 @@ def main(words, home=settings.HOME, connect=HuggingFace):
     args.command = command
     try:
         cap = settings.read_cap(home)
-        with closing(Ledger(Path(home) / "ledger.db", cap)) as ledger:
+        with closing(Ledger(Path(home) / "ledger.db", cap, now)) as ledger:
             return ACTIONS[args.action](Sender(ledger, connect(), say), args)
     except OverCap as refusal:
         say(f"Not sent: {refusal}. Only the owner may raise the cap. Ask for fewer minutes, "
@@ -110,7 +111,7 @@ def run(sender, args):
     jobs = "1 job" if order.parts == 1 else f"{order.parts} jobs"
     say(f"{batch}: {jobs} on {' or '.join(order.machines)}, {size_text(parcel)} sent. "
         f"{budget_text(sender)}")
-    return watch(sender, batch)
+    return watch(sender.follow, batch, sender)
 
 
 def size_text(parcel):
@@ -125,9 +126,9 @@ def budget_text(sender):
     )
 
 
-def watch(sender, batch):
+def watch(follow, batch, sender):
     try:
-        ended = sender.follow(batch)
+        ended = follow(batch)
     except KeyboardInterrupt:
         say(f"Its machines keep running. `workbudget cloud fetch {batch}` brings the results "
             f"back, and `workbudget cloud stop {batch}` stops them.")
@@ -154,7 +155,7 @@ def fetch(sender, args):
         folder = Path(sender.order(args.batch).results) / args.batch
         say(f"{args.batch} has ended, and its results were put in {folder}")
         return 0
-    return watch(sender, args.batch)
+    return watch(sender.take_over, args.batch, sender)
 
 
 def stop(sender, args):
@@ -183,6 +184,7 @@ def status(sender, args):
 
 
 def prices(sender, args):
+    sender.reconcile()
     left = sender.ledger.totals().left
     grouped = {machine for names in CLASSES.values() for machine in names}
     for name, machines in CLASSES.items():
