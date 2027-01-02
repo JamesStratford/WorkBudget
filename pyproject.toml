@@ -16,11 +16,14 @@ classifiers = ["Operating System :: Microsoft :: Windows", "Programming Language
 [project.urls]
 Repository = "https://github.com/JamesStratford/WorkBudget"
 
+[project.optional-dependencies]
+cloud = ["huggingface_hub>=2.9"]
+
 [project.scripts]
 workbudget = "workbudget.cli:main"
 
 [tool.setuptools]
-packages = ["workbudget"]
+packages = ["workbudget", "workbudget.cloud"]
 
 [tool.setuptools.package-data]
 workbudget = ["static/*"]
