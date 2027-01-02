@@ -8,7 +8,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import replace
 
-from . import demand, results
+from . import controls, demand, results
 from .windows import available, birth, busy, physical_mib, system, timestamp
 
 NOW = time.time
@@ -16,8 +16,9 @@ SHARED = -1
 OVERRIDE = -2  # Running outside the normal slot pool.
 BACKGROUND = -3  # Named tasks have their own lane and never take a foreground slot.
 BACKGROUND_PRIORITY = 3
-HISTORY_LIMIT = 5000
+HISTORY_LIMIT = 50_000  # Weeks of work, so the dashboard can show trends.
 RECENT_RUNS = 10
+INTERRUPTED = 130  # Exit code of a job ended by Ctrl+C or from the dashboard.
 MEMORY_RESERVE = "memory reserve"
 JOINING = "concurrent verification"
 ADDED_COLUMNS = (
@@ -48,6 +49,9 @@ ADDED_COLUMNS = (
     ("tickets", "drive_busy", "INTEGER"),
     ("tickets", "pack_at", "REAL"),  # When packing would have started this job.
     ("tickets", "pack_blocker", "TEXT"),  # Why packing would have held a job that started.
+    ("tickets", "steerable", "INTEGER"),  # Its launcher acts on requests from the dashboard.
+    ("tickets", "request", "TEXT"),
+    ("tickets", "by_hand", "INTEGER"),  # Started from the dashboard, ahead of its turn.
     ("history", "volume", "TEXT"),
     ("history", "threads", "REAL"),
     ("history", "disk", "REAL"),
@@ -70,6 +74,10 @@ class QueueTimeout(AdmissionError):
 
 class Deferred(AdmissionError):
     """The job would wait longer than its caller agreed to. It did not start."""
+
+
+class Stopped(AdmissionError):
+    """Someone stopped the job from the dashboard, before or after it started."""
 
 
 def check_memory(estimate, policy, *, background, ident=None):
@@ -155,6 +163,7 @@ def upgrade(db):
     CREATE TABLE IF NOT EXISTS deferrals(
       command_key TEXT, owner TEXT, created REAL, expires REAL, bypassed INTEGER,
       PRIMARY KEY(command_key, owner));
+    CREATE TABLE IF NOT EXISTS controls(k TEXT PRIMARY KEY, v);
     """)
 
 
@@ -230,7 +239,7 @@ def similar_memory(db, command):
 
 def ticket(db, kind, owner, priority, mb, drive, pid=None, *, created=None,
            solo=False, queue_timeout=None, command=None, command_key=None, gpu=False,
-           claimed=False, bypassed=0, volume=""):
+           claimed=False, bypassed=0, volume="", steerable=False):
     pid = pid or os.getpid()
     born = birth(pid)
     if born <= 0:
@@ -245,12 +254,12 @@ def ticket(db, kind, owner, priority, mb, drive, pid=None, *, created=None,
     return db.execute(
         """INSERT INTO tickets(pid,born,kind,owner,priority,requested,mb,drive,created,
                                solo,queue_timeout,command,command_key,gpu,
-                               claimed,bypassed,volume,threads,disk)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                               claimed,bypassed,volume,threads,disk,steerable)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             pid, born, kind, owner[:80], priority, mb, effective, drive,
             NOW() if created is None else created, solo, queue_timeout, command, command_key, gpu,
-            claimed, bypassed, volume, threads, disk,
+            claimed, bypassed, volume, threads, disk, steerable,
         ),
     ).lastrowid
 
@@ -391,6 +400,7 @@ def deserves_room(row, why, running, free, policy):
 
 def ranking(row, now):
     return (
+        row["request"] != controls.NEXT,
         max(0, row["priority"] - int((now - row["created"]) / 120)),
         row["created"],  # Reissued background tickets retain their original place.
         row["id"],
@@ -411,6 +421,7 @@ def admit_in_transaction(db, ident, cpu, policy, *, quiet=False):
 def admit_one(db, candidates, cpu, policy, *, quiet=False):
     """Claim at most one candidate in the caller's admission transaction."""
     now = NOW()
+    policy = controls.effective(db, policy)
     # Refresh every contender before ranking. A ticket from an older profile
     # has no separate request, so retain its original reservation as the floor.
     kinds = db.execute(
@@ -447,6 +458,8 @@ def admit_one(db, candidates, cpu, policy, *, quiet=False):
     # Even a suspended launcher must stop holding up other jobs at its deadline.
     waiting = []
     for r in pending:
+        if r["id"] in candidates and r["request"] == controls.STOP:
+            raise Stopped("Stopped from the dashboard. Command did not start.", r["id"])
         limit = r["queue_timeout"] or policy.queue_timeout
         if r["solo"] is not None and now - r["created"] >= limit:
             if r["id"] in candidates:
@@ -457,12 +470,17 @@ def admit_one(db, candidates, cpu, policy, *, quiet=False):
             continue
         if r["id"] in candidates and r["passed"]:
             return r["id"], SHARED, ""
+        if r["id"] in candidates and r["request"] == controls.START:
+            db.execute("UPDATE tickets SET started=?,slot=?,by_hand=1 WHERE id=?",
+                       (now, OVERRIDE, r["id"]))
+            return r["id"], OVERRIDE, ""
         if not r["solo"] and r["id"] in candidates:
             # A measurement can be a one-off. Defer such a job with advice, but never reject it.
             estimate = r["requested"] if r["command_key"] else r["mb"]
             check_memory(estimate, policy, background=r["priority"] == 3, ident=r["id"])
         waiting.append(r)
     free = available()
+    paused = controls.pause_end(db) > now
     reason = ""
     overtaken = []
     held = []
@@ -470,6 +488,10 @@ def admit_one(db, candidates, cpu, policy, *, quiet=False):
         if r["passed"] or r["check_key"] in running_keys:
             if r["id"] in candidates:
                 return None, None, JOINING
+            continue
+        if paused:
+            if r["id"] in candidates:
+                reason = controls.PAUSED
             continue
         # Stop refilling slots when a solo request reaches the front. The
         # election and claim share a writer lock across all launchers.
@@ -582,7 +604,8 @@ def record_completion(db, ident, rc, metrics, *, named=False, recovered=False, e
                                volume,threads,disk,drive_busy,pack_saved,pack_blocker)
            SELECT s.kind,s.owner,s.started-s.created,?-s.started,?,?,?,?,?,?,?,
                   t.command,t.command_key,t.resident,t.blocker,
-                  CASE WHEN t.slot=? THEN 'override' WHEN t.solo THEN 'solo'
+                  CASE WHEN t.by_hand THEN 'manual' WHEN t.slot=? THEN 'override'
+                       WHEN t.solo THEN 'solo'
                        WHEN t.slot=? THEN 'background' ELSE 'queued' END,
                   t.volume,t.busy_threads,t.busy_disk,t.drive_busy,s.started-t.pack_at,
                   t.pack_blocker
@@ -662,6 +685,7 @@ def status(db, policy):
     # Release the snapshot before writing to a potentially blocked terminal.
     with tx(db, write=False):
         merged = int(stat(db, "merged"))
+        policy, pause_end = controls.effective(db, policy), controls.pause_end(db)
         tickets, running_keys = ticket_snapshot(db)
         inbox = db.execute("SELECT * FROM inbox ORDER BY first LIMIT 20").fetchall()
         history = db.execute("SELECT * FROM history ORDER BY id DESC LIMIT 8").fetchall()
@@ -680,6 +704,9 @@ def status(db, policy):
         f"slots {len(policy.masks)}   threads/slot {policy.threads(0)}{spare}   merged {merged}   "
         f"packing {policy.packing}"
     )
+    if pause_end > NOW():
+        ends = "" if pause_end == controls.UNTIL_RESUMED else f" for {int(pause_end - NOW())}s more"
+        print(f"PAUSED by the user{ends}. Running jobs continue and no new job starts.")
     for r in tickets:
         if birth(r["pid"]) not in (-1, r["born"]):
             continue

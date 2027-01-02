@@ -3,7 +3,7 @@
 import math
 import statistics
 
-from . import queue
+from . import controls, queue
 from .windows import available
 
 NEVER = math.inf
@@ -13,14 +13,14 @@ PLACE_KEPT_SECONDS = 600
 
 
 def expected_runtime(db, job):
-    """Typical duration of the same command, then of similar ones."""
+    """Typical duration of the same command, then of similar ones. An interrupted run ended early."""
     lookups = [("command_key", job["command_key"]), ("command", job["command"])]
     if not job["command_key"]:
         lookups = [("kind", job["kind"])]
     for column, value in lookups:
         durations = [r[0] for r in db.execute(
-            f"""SELECT duration FROM history WHERE {column}=? AND duration>0
-                ORDER BY id DESC LIMIT ?""", (value, queue.RECENT_RUNS),
+            f"""SELECT duration FROM history WHERE {column}=? AND duration>0 AND rc!=?
+                ORDER BY id DESC LIMIT ?""", (value, queue.INTERRUPTED, queue.RECENT_RUNS),
         )]
         if value and durations:
             return statistics.median(durations)
@@ -60,7 +60,7 @@ class Situation:
     def __init__(self, db, ident, policy):
         now = queue.NOW()
         rows, _ = queue.ticket_snapshot(db)
-        self.policy = policy
+        self.policy = policy = controls.effective(db, policy)
         self.free = available()
         self.row = next(r for r in rows if r["id"] == ident)
         self.running = [(remaining(db, r, now), r) for r in rows if r["started"] is not None]
@@ -73,6 +73,11 @@ class Situation:
         # Zero means something the forecast cannot time is in the way, such as CPU load,
         # jobs ahead or room held for a larger one.
         self.start = forecast(self.row, self.running, self.free, now, policy) or UNKNOWN
+        pause_end = controls.pause_end(db)
+        if pause_end == controls.UNTIL_RESUMED:
+            self.start = UNKNOWN
+        elif pause_end > now:
+            self.start = max(self.start or 0, pause_end - now)
 
     def explain(self, blocker):
         row = self.row
@@ -116,7 +121,8 @@ class Situation:
             choices.append(
                 "If nothing else is left to do, run it as a background task with --wait."
             )
-        choices.append("Run something smaller now, such as one project or one test class.")
+        if controls.PAUSED not in str(blocker):  # A pause holds small jobs too.
+            choices.append("Run something smaller now, such as one project or one test class.")
         if queue.MEMORY_RESERVE in str(blocker) and not self.row["claimed"]:
             doubt = "may come from an unusual run" if self.measured else "is a guess"
             choices.append(

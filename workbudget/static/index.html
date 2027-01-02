@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="token" content="{{token}}">
+<title>WorkBudget</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='4' fill='%23257de0'/%3E%3Cpath d='M4 11V8M8 11V5M12 11V7' stroke='white' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="dashboard.css">
+<script src="dashboard.js" defer></script>
+</head>
+<body>
+<header class="bar">
+  <h1>WorkBudget</h1>
+  <p class="state" id="state" role="status">Connecting</p>
+  <div class="pause" id="pause-controls">
+    <span class="hint">Hold new jobs for</span>
+    <button type="button" data-pause="15">15 min</button>
+    <button type="button" data-pause="60">1 hour</button>
+    <button type="button" data-pause="">Until I resume</button>
+  </div>
+  <button type="button" class="primary" id="resume" hidden>Resume the queue</button>
+</header>
+<p class="notice" id="notice" role="alert" hidden></p>
+
+<main>
+  <section aria-labelledby="impact-title">
+    <div class="periods" role="group" aria-label="Period">
+      <button type="button" data-hours="6">6 hours</button>
+      <button type="button" data-hours="24">24 hours</button>
+      <button type="button" data-hours="72">3 days</button>
+      <button type="button" data-hours="168">7 days</button>
+      <button type="button" data-hours="720">30 days</button>
+    </div>
+    <h2 class="verdict" id="impact-title">Reading the history</h2>
+    <p class="lead" id="impact-detail"></p>
+    <div class="balance" id="balance"></div>
+    <details class="method">
+      <summary>How this is worked out</summary>
+      <p>Waiting is measured from the first request to the start, including any time a job was
+        sent away and came back. An agent may have done other work meanwhile.</p>
+      <p>Slowdown is an estimate. It compares each command with its own earlier runs that had
+        nothing beside them. The case without a queue starts every job the moment it was
+        requested and assumes the same work.</p>
+      <p>It leaves out what the history cannot show: paging that never happened, a desktop that
+        stayed responsive, and repeated background requests that were merged.</p>
+    </details>
+    <dl class="tiles" id="tiles"></dl>
+  </section>
+
+  <section aria-labelledby="now-title">
+    <h2 id="now-title">Right now</h2>
+    <div class="meters">
+      <div class="meter"><span>Processor</span><strong id="cpu-text">–</strong>
+        <progress id="cpu" max="100" value="0" aria-label="Processor use"></progress></div>
+      <div class="meter"><span>Memory</span><strong id="memory-text">–</strong>
+        <progress id="memory" max="100" value="0" aria-label="Memory use"></progress></div>
+    </div>
+    <div class="scroll">
+      <table class="jobs" id="jobs">
+        <thead><tr><th>Job</th><th>State</th><th class="number">Time</th>
+          <th class="number">Uses</th><th><span class="unseen">Controls</span></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <p class="empty" id="no-jobs" hidden>Nothing is running or waiting.</p>
+    <p class="hint" id="tasks"></p>
+  </section>
+
+  <section class="charts" aria-label="Charts">
+    <figure class="wide" id="timeline"><figcaption><h3>Jobs running and waiting</h3>
+      <p>Average number at a time, without background tasks</p></figcaption></figure>
+    <figure class="wide" id="outcomes"><figcaption><h3>How jobs started</h3>
+      <p>Jobs finished in each period</p></figcaption></figure>
+    <figure id="slowdown"><figcaption><h3>The cost of running side by side</h3>
+      <p>Run time against the same command on its own, over all history</p></figcaption></figure>
+    <figure id="blockers"><figcaption><h3>What jobs waited for</h3>
+      <p>Waiting time by the last thing that held each job</p></figcaption></figure>
+    <figure id="groups"><figcaption><h3>Where the time went</h3>
+      <div class="periods" role="group" aria-label="Group by">
+        <button type="button" data-group="owners">By session</button>
+        <button type="button" data-group="commands">By command</button>
+      </div></figcaption><div class="scroll"><table><thead></thead><tbody></tbody></table></div></figure>
+  </section>
+
+  <section aria-labelledby="settings-title">
+    <h2 id="settings-title">Settings</h2>
+    <p class="hint">A change applies at once to every waiting job and stays until you reset it.
+      Running jobs carry on, and the configuration file is not edited.</p>
+    <form class="settings" id="settings">
+      <div data-setting="slots"><label for="slots">Jobs at once</label>
+        <input id="slots" type="number" min="1" step="1" inputmode="numeric">
+        <p>More jobs wait less and slow each other more.</p></div>
+      <div data-setting="reserve_mib"><label for="reserve_mib">Memory kept free (MiB)</label>
+        <input id="reserve_mib" type="number" min="0" step="512" inputmode="numeric">
+        <p>A job starts only if this much is left for everything else.</p></div>
+      <div data-setting="patience"><label for="patience">Send a job away after (seconds)</label>
+        <input id="patience" type="number" min="0" step="10" inputmode="numeric">
+        <p>If the forecast wait is longer, the agent is told to come back later.</p></div>
+      <div data-setting="packing"><label for="packing">Packing</label>
+        <select id="packing">
+          <option value="off">Off</option>
+          <option value="shadow">Trial, measure only</option>
+          <option value="on">On</option>
+        </select>
+        <p id="packing-result">Starts extra jobs when their measured use fits.</p></div>
+    </form>
+  </section>
+</main>
+<div class="tip" id="tip" hidden></div>
+</body>
+</html>
