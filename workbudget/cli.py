@@ -38,7 +38,6 @@ def parser():
     for command in (run, check):
         command.add_argument("owner", help="label shown in status")
         command.add_argument("command", nargs=argparse.REMAINDER, help="executable and arguments")
-    commands.add_parser("cloud", help="run scripts on rented machines within a spending cap")
     status = commands.add_parser("status", help="show capacity, queue and recent work")
     status.add_argument("--watch", action="store_true", help="refresh every five seconds")
     dashboard = commands.add_parser(
@@ -70,11 +69,6 @@ def main():
 
 def _main():
     try:
-        if sys.argv[1:2] == ["cloud"]:
-            # Rented machines need none of the local queue, so nothing of it is opened.
-            from .cloud.command import main as cloud
-
-            return cloud(sys.argv[2:])
         if len(sys.argv) in (5, 6) and sys.argv[1] == "_task":
             root = config.home()
             policy, tasks = config.load(root)
