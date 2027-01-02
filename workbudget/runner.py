@@ -12,12 +12,12 @@ import time
 from functools import partial
 from pathlib import Path
 
-from . import advice, results, worker
+from . import advice, controls, results, worker
 from .commands import fingerprint, label, tool_name
 from .demand import Meter, volume_of
 from .queue import (
-    BACKGROUND_PRIORITY, OVERRIDE, SHARED, Deferred, QueueTimeout, admit_in_transaction,
-    complete, keep_place,
+    BACKGROUND_PRIORITY, INTERRUPTED, OVERRIDE, SHARED, Deferred, QueueTimeout,
+    Stopped, admit_in_transaction, complete, keep_place,
     record_unstarted, register_check, report_usage, resume_place, similar_memory, stat, ticket, tx,
     wait,
 )
@@ -176,6 +176,7 @@ def queue_job(db, policy, args):
         command=command, command_key=command_key,
         gpu=getattr(args, "gpu", False) or uses_gpu(args.command),
         claimed=args.memory is not None, bypassed=bypassed, volume=volume_of(Path.cwd()),
+        steerable=True,
     )
 
 
@@ -202,6 +203,44 @@ def check(db, policy, args):
         pass
     report(lines)  # Every launcher would wait on a blocked terminal inside the transaction.
     return rc
+
+
+def refuse_override(seconds):
+    """An override skips the queue's own rules, but not a pause that a person asked for."""
+    ends = "when the user resumes the queue" if seconds == controls.UNTIL_RESUMED else (
+        f"in about {advice.duration(seconds)}")
+    report([
+        f"NOT STARTED (exit {DEFERRED_EXIT}). Your command did not run and changed nothing.",
+        f"Blocked by: {controls.PAUSED}. --override does not skip it.",
+        f"Expected start: {ends}. Run the same command again then.",
+    ])
+    return DEFERRED_EXIT
+
+
+def obey_stop(db, ident, meter):
+    """Measure a running job as before, and end it once someone asks from the dashboard."""
+    def sampled(sample):
+        meter(sample)
+        try:
+            stopping = controls.asked_to_stop(db, ident)
+        except sqlite3.Error:
+            return  # The next sample asks again.
+        if stopping:
+            raise Stopped("Stopped from the dashboard while running.", ident)
+    return sampled
+
+
+def leave_stopped(db, ident, *, started):
+    """Tell the caller that a person ended its job, so an agent does not simply start it again."""
+    effect = "It may have left partial output." if started else (
+        "Your command did not run and changed nothing.")
+    report([f"STOPPED by the user from the dashboard (exit {INTERRUPTED}). {effect}",
+            "Do not run it again unless the user asks."])
+    if not started:
+        try:
+            record_unstarted(db, ident, INTERRUPTED, "stopped")
+        except sqlite3.Error as error:
+            report([f"could not record this wait: {error}"])
 
 
 def account(db, ident, rc, metrics, *, finished=None, pending=None, tasks=None, started=None):
@@ -254,6 +293,9 @@ def foreground(db, policy, args):
             raise ValueError("Use --solo or --override on the outer job. Nested jobs share its slot.")
         with confine() as job:
             return run(cmd, int(os.environ["WORKBUDGET_ACTIVE"]), timeout, job=job)
+    pause_left = controls.pause_end(db) - time.time()
+    if override and pause_left > 0:
+        return refuse_override(pause_left)
     # Asking for a deadline or for exclusive use is already a decision to wait.
     patient = solo or getattr(args, "wait", False) or getattr(args, "queue_timeout", None)
     if override:
@@ -269,16 +311,19 @@ def foreground(db, policy, args):
             register_check(db, key, ident)
     metrics = (0, 0, 0, 0)
     finished = None
+    slot = None
     rc = 1
     try:
-        patience = None if patient else advice.Patience(db, ident, policy, policy.patience)
+        limit = controls.effective(db, policy).patience
+        patience = None if patient else advice.Patience(db, ident, policy, limit)
         slot = OVERRIDE if override else wait(db, ident, policy, on_blocked=patience)
         if slot == SHARED:
             print("[workbudget] identical concurrent verification passed", file=sys.stderr)
             rc = 0
             return rc
         mask, threads = policy.mask(slot), policy.threads(slot)
-        place = "override" if override else f"slot {slot}"
+        place = "override" if override else (
+            "started from the dashboard" if slot == OVERRIDE else f"slot {slot}")
         if solo:
             print("[workbudget] solo: Windows manages memory. Paging may slow the PC.",
                   file=sys.stderr, flush=True)
@@ -288,7 +333,8 @@ def foreground(db, policy, args):
             flush=True,
         )
         with confine(mask) as job:
-            job.on_sample = Meter(partial(report_usage, db, ident), volume_of(Path.cwd()), drive_times)
+            job.on_sample = obey_stop(db, ident, Meter(
+                partial(report_usage, db, ident), volume_of(Path.cwd()), drive_times))
             try:
                 rc = run(cmd, threads, timeout, job=job)
             finally:
@@ -303,6 +349,10 @@ def foreground(db, policy, args):
         rc = TIMEOUT_EXIT
         leave_queue(db, ident, policy, exc, rc)
         raise
+    except Stopped:
+        rc = INTERRUPTED
+        leave_stopped(db, ident, started=slot is not None)
+        return rc
     except KeyboardInterrupt:
         rc = 130
         raise

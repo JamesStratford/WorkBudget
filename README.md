@@ -27,6 +27,7 @@ workbudget run api dotnet test
 workbudget run --blocking hotfix dotnet build -c Release
 workbudget run --kind render --memory 4096 --drives D art blender -b scene.blend -f 1
 workbudget status --watch
+workbudget dashboard
 ```
 
 All WorkBudget options go **before the owner**. Arguments after it belong to the child. The launcher preserves standard streams, the working directory and the caller's permissions. Use an executable or invoke your shell explicitly for shell syntax. Keep interactive editors and persistent servers outside the queue.
@@ -44,7 +45,7 @@ All WorkBudget options go **before the owner**. Arguments after it belong to the
 | Background | Named tasks have a separate lane at idle priority. They run one at a time and never take a foreground slot. |
 | Runtime | The default limit is 2,700 seconds of execution. Set `--timeout SECONDS` from 1 to 4,294,967. Queue time is separate. |
 | Queue | Return exit code 75 with advice if the forecast wait exceeds 120 seconds (`patience`). With `--wait`, `--queue-timeout SECONDS` or `--solo`, stay queued for up to 900 seconds (`queue_timeout`). |
-| Exit | Child exit code on completion, 75 if deferred, 1 for an impossible estimate, 125 on queue timeout, 124 on execution timeout, 127 for a missing executable, 130 on a handled interrupt. |
+| Exit | Child exit code on completion, 75 if deferred, 1 for an impossible estimate, 125 on queue timeout, 124 on execution timeout, 127 for a missing executable, 130 on a handled interrupt or a stop from the dashboard. |
 
 WorkBudget samples the physical memory each job uses. It reserves the highest peak from the last ten runs of the same command in the same repository, including its worktrees. Folder paths in arguments are ignored, so a new output folder does not lose that history. For a new command it uses the typical peak of commands with the same label, and at least 1,536 MiB for builds and tests, 4,096 for Blender or 2,048 for FFmpeg and ShaderCompiler. An explicit `--memory` replaces any of these, for example after one unusually large run. `--kind` groups jobs for exclusivity. Named tasks learn from their kind. RAM and drive reservations are cooperative. They cannot evict processes or throttle unrelated applications.
 
@@ -98,7 +99,31 @@ Windows may page to disk, slow down, or fail an allocation. Other programs and i
 workbudget run --override urgent dotnet test
 ```
 
-This starts a foreground job immediately, even alongside a solo job. It skips queue ordering, occupied slots, pressure checks, drive locks and workload exclusivity. It can cause paging or allocation failures. The job keeps its below-normal priority, CPU affinity, execution timeout and process cleanup. Other jobs keep running. Status marks the job as `override` and ordinary admissions count its resource use. Use either `--solo` or `--override` on the outer command.
+This starts a foreground job immediately, even alongside a solo job. It skips queue ordering, occupied slots, pressure checks, drive locks and workload exclusivity. It can cause paging or allocation failures. The job keeps its below-normal priority, CPU affinity, execution timeout and process cleanup. Other jobs keep running. It does not skip a pause set in the dashboard, which returns exit code 75. Status marks the job as `override` and ordinary admissions count its resource use. Use either `--solo` or `--override` on the outer command.
+
+## See the impact and take control
+
+```powershell
+workbudget dashboard
+```
+
+This opens a page at `http://127.0.0.1:8765` that reads the same queue. Close it with Ctrl+C. Scheduling does not depend on it. Pass `--port` to use another port or `--no-browser` to only print the address.
+
+**Impact** compares what the queue costs with what it prevents, for the last 6 hours to 30 days. Waiting is measured. Slowdown is an estimate. WorkBudget takes each command's run time with nothing beside it as normal and finds how much longer the same command takes with one, two or more jobs alongside. It applies that to the overlap that happened, and to the overlap there would have been if every job had started when it was requested. The estimate cannot see avoided paging or a responsive desktop, and the same command can also slow down because its code changed. It needs repeated successful runs, and says so until it has them.
+
+**Controls** reach every launcher through the shared database, so they act within about two seconds.
+
+| Control | Effect |
+| --- | --- |
+| Pause | No new job starts until the pause ends, including jobs with `--override`. Running jobs continue. Waiting commands keep their own queue timeout. Named tasks get a fresh one. |
+| Start now | Starts a waiting job at once, even during a pause or when slots and memory are full. History counts it as `manual`. |
+| Move to front | Starts a waiting job before the others, once it fits. |
+| Stop or Cancel | Ends a job and its process tree. The launcher exits with code 130 and tells the agent not to run it again. |
+| Settings | Replace `slots`, `reserve_mib`, `patience` or `packing` until you reset them. `config.toml` is not edited. `slots` and `packing` need `cpu = "shared"`. |
+
+Named tasks can be paused, but not started or stopped one at a time. Launchers from before version 0.4 ignore the controls until they finish.
+
+The server accepts connections from this computer only and refuses changes from other websites. Any account signed in to this computer can open it while it runs. It shows owner and command labels, never full command lines.
 
 ## Configure the shared profile
 
@@ -117,7 +142,7 @@ queue_timeout = 900
 exclusive = ["index", "render", "blender"]
 ```
 
-`workbudget status` shows the active profile, CPU use, available memory, reservations, queue and recent completions. Active slots show execution time and queue wait separately. History keeps the last 5,000 runs, deferrals and timeouts, with the last reason each job waited. The peak shown is job commit, which can exceed the physical memory used for estimates. I/O counts include cached files and pipes. Use short, non-sensitive owner labels. The database records labels, timings, process identities, resource estimates and counts. It stores a short command label, such as `dotnet test Api.Tests`, and a hash of the full command. The label is the program and, where recognised, its subcommand, module, script or build target. It does not store option values, full command lines or captured output.
+`workbudget status` shows the active profile, CPU use, available memory, reservations, queue and recent completions. Active slots show execution time and queue wait separately. History keeps the last 50,000 runs, deferrals and timeouts, with the last reason each job waited. The peak shown is job commit, which can exceed the physical memory used for estimates. I/O counts include cached files and pipes. Use short, non-sensitive owner labels. The database records labels, timings, process identities, resource estimates and counts. It stores a short command label, such as `dotnet test Api.Tests`, and a hash of the full command. The label is the program and, where recognised, its subcommand, module, script or build target. It does not store option values, full command lines or captured output.
 
 ### Fit more jobs together
 
@@ -174,7 +199,7 @@ Add a rule like this to your project's agent instructions and use the same profi
 >
 > Use normal scheduling by default. You may decide to add `--override` before OWNER for an immediate start if the cost of waiting outweighs the risk of disrupting other agents' work and reducing workstation capacity. Check status first. Use `--solo` when a large job can wait to run alone.
 
-No agent hooks, model credentials or network services are required. Only wrapped commands participate.
+No agent hooks, model credentials or external services are required. Only wrapped commands participate.
 
 ### Optional concurrent verification sharing
 

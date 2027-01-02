@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
-from . import demand, queue, results
+from . import controls, demand, queue, results
 from .queue import put, stat, ticket, tx
 from .windows import birth, cancel, cancellation
 
@@ -143,9 +143,18 @@ def recover(db):
         reconcile(db, attempt["id"])
 
 
+def restart_waits(db):
+    """A long pause must not use up the time that tasks may wait for admission."""
+    db.execute("DELETE FROM tickets WHERE pid=? AND priority=3 AND started IS NULL", (os.getpid(),))
+    db.execute("DELETE FROM stats WHERE k GLOB 'waiting:*'")
+
+
 def claim(db, policy, tasks, cpu):
     """Refresh ready tickets and reserve one slot in the same transaction."""
     recover(db)
+    if controls.pause_end(db) > queue.NOW():
+        restart_waits(db)
+        return None, None, controls.PAUSED
     # Old profiles and newly configured edges can lack a requirement. Capture
     # the current generation once, preserving any progress already recorded.
     pending = dict(db.execute("SELECT name,seq FROM inbox"))

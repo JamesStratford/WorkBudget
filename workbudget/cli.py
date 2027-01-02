@@ -10,6 +10,8 @@ from contextlib import closing
 
 from . import config, queue, runner, worker
 
+DASHBOARD_PORT = 8765
+
 
 def parser():
     cli = argparse.ArgumentParser(prog="workbudget", description=__doc__)
@@ -38,6 +40,10 @@ def parser():
         command.add_argument("command", nargs=argparse.REMAINDER, help="executable and arguments")
     status = commands.add_parser("status", help="show capacity, queue and recent work")
     status.add_argument("--watch", action="store_true", help="refresh every five seconds")
+    dashboard = commands.add_parser(
+        "dashboard", help="open analytics and manual controls in a browser")
+    dashboard.add_argument("--port", type=int, default=DASHBOARD_PORT)
+    dashboard.add_argument("--no-browser", action="store_true", help="only print the address")
     enqueue = commands.add_parser("enqueue", help="queue a named task from config.toml")
     enqueue.add_argument("name")
     commands.add_parser("drain", help="process named tasks until the inbox is empty")
@@ -87,6 +93,8 @@ def _main():
                 # Windows waits take a DWORD in milliseconds. 0xFFFFFFFF means infinite.
                 config.number(args.timeout, "timeout", high=0xFFFFFFFE // 1000)
             args.drives = config.drives(args.drives)
+        if args.action == "dashboard":
+            config.number(args.port, "port", 1, 65535)
         root = config.home()
         policy, tasks = config.load(root)
         with closing(queue.connect(root)) as db:
@@ -103,6 +111,12 @@ def _main():
                     if not args.watch:
                         return 0
                     time.sleep(5)
+            if args.action == "dashboard":
+                from . import web  # Loading a server would slow every other command.
+                return web.serve(
+                    lambda: queue.connect(root), lambda: config.load(root)[0], args.port,
+                    browser=not args.no_browser,
+                )
             if args.action == "enqueue":
                 task = tasks.get(args.name)
                 if task and not task.solo:
